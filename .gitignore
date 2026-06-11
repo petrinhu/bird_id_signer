@@ -68,3 +68,125 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+
+# =============================================================================
+# SEGURANCA / AppSec — adicionado para hardening defensivo
+# CONTEXTO DE RISCO: este diretorio e SIMULTANEAMENTE
+#   (a) repositorio git com remote PUBLICO (Codeberg), e
+#   (b) pasta de sincronizacao em nuvem (IDrive).
+# Qualquer segredo em plaintext aqui vaza por DUAS vias independentes.
+# Postura: fail-secure / secure-by-default — ignora-se por padrao tudo que
+# possa carregar segredo, chave, credencial, config local ou PII. Versionar um
+# arquivo que casou com estes globs exige decisao consciente (`git add -f`),
+# nunca o contrario. NUNCA remova regras daqui "porque o git ignorou meu
+# arquivo" — confirme antes que o arquivo e realmente publico.
+# =============================================================================
+
+# ---> Chaves privadas, certificados e material criptografico — NUNCA versionar
+# (o app manipula cadeia PEM, client_secret e assina hashes)
+*.pem
+*.key
+*.keys
+*.crt
+*.cer
+*.der
+*.csr
+*.p12
+*.pfx
+*.p8
+*.p7b
+*.pkcs12
+*.jks
+*.keystore
+*.truststore
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+# Chaves OpenPGP / GnuPG e bancos de senha
+*.gpg
+*.asc
+*.pgp
+secring.*
+*.kdbx
+*.kdb
+
+# ---> Tokens, OTP e credenciais de API (Bird-ID / CESS / VaultID)
+# access_token, client_secret, OTP, Authorization VCSchema, raw_signature
+*.token
+*token*
+*.access_token
+*.refresh_token
+*.jwt
+*secret*
+*credential*
+*password*
+*passwd*
+*.otp
+client_secret*
+apikey*
+api_key*
+*.apikey
+
+# ---> Config / estado local da app
+# Config sensivel deve morar em XDG (~/.config, ~/.local/state), NUNCA no repo.
+# Globs amplos (*.ini/*.conf) sao intencionais: se um .conf for comprovadamente
+# publico, versione-o explicitamente com `git add -f <arquivo>`.
+config.json
+config.local.*
+settings.json
+settings.local.*
+*.local.json
+*.ini
+*.conf
+*.cfg
+.env
+.env.*
+*.env
+!.env.example
+!.env.sample
+!.env.template
+!*.env.example
+!*.env.sample
+!*.env.template
+
+# ---> Saidas de assinatura / teste (contem PII: CPF, nome do titular, e
+# possivelmente a propria assinatura criptografica)
+signed_output/
+test-output/
+test_output/
+output/
+out/
+downloads/
+*.signed.*
+*.assinado.*
+# Containers de assinatura CMS/PKCS#7 e enveloped data
+*.p7s
+*.p7m
+*.cms
+*.pkcs7
+# PDFs/arquivos assinados gerados em teste (descomente se nenhum PDF deve
+# ser versionado neste repo; por ora so os marcados como assinados acima):
+# *.pdf
+
+# ---> Logs e dumps de trafego HTTP — podem conter header Authorization,
+# client_secret no corpo, OTP, CPF, prepared_hash, raw_signature
+*.har
+http-dump*
+request*.json
+response*.json
+*.request.json
+*.response.json
+curl-trace*
+*.pcap
+*.pcapng
+
+# ---> Despejos de memoria / core dumps (podem reter segredos em RAM:
+# OTP, access_token, chave privada carregada)
+core
+core.*
+*.core
+*.dmp
+vgcore.*
+

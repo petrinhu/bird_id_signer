@@ -10,15 +10,37 @@ GUI desktop em **C++/GTK** para assinar documentos com o certificado digital **B
 
 O fluxo completo é: autenticar usuário → preparar documento no CESS (gera hash) → enviar hash à Cloud API Bird-ID para assinatura criptográfica → juntar assinatura ao documento no CESS → baixar documento assinado.
 
+**Licença:** AGPL-3.0-or-later (copyleft de rede). Cabeçalho `SPDX-License-Identifier: AGPL-3.0-or-later` nos fontes; `LICENSE` na raiz (ADR-010).
+
 ---
 
 ## Stack
 
-- **Linguagem:** C++17
-- **GUI:** GTK 4 (via gtkmm-4.0)
+- **Linguagem:** C++23 (`CMAKE_CXX_STANDARD 23` + `CMAKE_CXX_STANDARD_REQUIRED ON`; `std::expected` nativo — GCC 13+/Clang 16+)
+- **GUI:** GTK 4 via **gtkmm-4.0** + **libadwaita-1**
 - **HTTP:** libcurl
-- **JSON:** nlohmann/json ou rapidjson
-- **Build:** CMake 3.20+
+- **JSON:** nlohmann/json
+- **Secrets:** libsecret (GNOME Keyring)
+- **Build:** CMake 3.20+ (`FetchContent` **pinado por commit SHA** ou `URL_HASH`, nunca tag mutável; gtkmm/libadwaita/libcurl/libsecret de sistema via PkgConfig)
+- **Distribuição:** pacotes nativos RPM (Fedora) + DEB (Ubuntu) + PKGBUILD (Manjaro/Arch) (ADR-011)
+
+---
+
+## Decisões de Arquitetura (ADRs)
+
+Decisões aprovadas pelo líder supremo (petrus) via AskUserQuestion. **Fonte canônica detalhada: o bloco de ADRs no header de `TODO.md`** (hub-and-spoke — não duplicar). Resumo de referência:
+
+- **ADR-001 Camadas** — 4 camadas com inversão de dependência: Front (`src/ui/`) / Mid (`src/app/`) / Back (`src/core/`) / Foundation (`src/platform/`). Modelos de domínio no **Back**, sem plataforma; orquestrador no **Mid**, sem gtkmm (progresso via callback → `Glib::Dispatcher`); Foundation só mecanismo (adapters libcurl/libsecret, `Redactor`, `secure_zero`).
+- **ADR-002 Deps** — CMake `FetchContent` (pin por **commit SHA**/`URL_HASH`) + PkgConfig (gtkmm/libadwaita/libcurl/libsecret de sistema; nlohmann/json + gtest via `FetchContent`).
+- **ADR-003 JSON** — nlohmann/json.
+- **ADR-004 Threading** — `std::thread` + `Glib::Dispatcher`; cancelamento cooperativo via `std::stop_source`/`std::stop_token` propagado ao `CURLOPT_XFERINFOFUNCTION`; timeouts connect/read.
+- **ADR-005 FlowState + SAGA** — Pipeline + `enum class FlowState` + SAGA; `std::expected<void, StepError>` por etapa (C++23); inventário explícito de compensações; retry só em GET idempotente.
+- **ADR-006 Segurança (REVISADO)** — `client_secret` **e** `access_token` de sessão no keyring (libsecret) com `expires_at`/revoke-no-logout/apagamento-na-expiração (revoga o antigo "token só em memória"); `otp` nunca persiste; `SecureString` com `explicit_bzero` (**nunca `std::fill`**) + `mlock` + `prctl(PR_SET_DUMPABLE,0)`; TLS `VERIFYPEER=1`/`VERIFYHOST=2` **sempre** (sem toggle), `CAINFO` configurável, TLS 1.2 mín.; `ILogger` único caminho + `Redactor::sanitize()`; proibir `CURLOPT_VERBOSE` em release; config/estado em **XDG**, nunca relativo ao repo.
+- **ADR-007 Stack C++23** — `std::expected` nativo.
+- **ADR-008 Escopo OAuth** — `scope=signature_session` (reutilizável) no fluxo desktop; torna etapas 7-8 reentráveis.
+- **ADR-009 UI toolkit** — gtkmm-4.0 + libadwaita-1.
+- **ADR-010 Licença** — AGPL-3.0-or-later; SPDX nos fontes; `LICENSE` na raiz.
+- **ADR-011 Distribuição** — pacotes nativos RPM + DEB + PKGBUILD.
 
 ---
 
@@ -269,6 +291,7 @@ Accept: application/json
 ```
 
 Resposta 201:
+> **Nota:** GET retornando 201 é anomalia de contrato do CESS; o cliente HTTP deve tolerar toda a família 2xx (ver F2/C3), não só 200. Logar o status exato e confirmar em homologação.
 ```json
 {
   "tcn": "...",
