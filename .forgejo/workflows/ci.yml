@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# F8 — Pipeline CI: build + testes (C++23)
+# Plataforma: Forgejo Actions (Codeberg) — sintaxe compativel com GitHub Actions.
+# Roda: push para main, pull_request.
+# Container: Fedora 41 (mesmo ecossistema de desenvolvimento e empacotamento alvo).
+#
+# Por que Fedora 41 em container e nao o runner cru: o alvo de empacotamento (J2)
+# inclui RPM/Fedora, entao compilar no mesmo ecossistema reduz surpresa de "passa
+# no CI, quebra no pacote". A imagem e fixada por TAG de major (`fedora:41`); o
+# determinismo real do build vem das deps PINADAS (FetchContent por commit SHA +
+# URL_HASH no CMakeLists; ADR-002), nao da imagem base.
+#
+# Secret-scan/SCA NAO vivem aqui — ficam em security.yml (gitleaks + osv-scanner),
+# para separar "o codigo compila e os testes passam" de "o supply chain esta limpo".
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: o CI so precisa LER o repo (clonar e compilar). Sem write em
+# contents/packages/etc. — build de validacao nao publica nada.
+permissions:
+  contents: read
+
+# Um run novo por ref cancela o anterior (push rapido em sequencia / rebase de PR
+# nao acumula fila no runner global). Nao afeta corretude — so economiza recurso.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # Build + testes — compila em Release (exercita o hardening de S4) e roda ctest
+  # ===========================================================================
+  build-test:
+    name: "Build e testes (C++23 / Fedora)"
+    runs-on: codeberg-small          # runner global do Codeberg
+    container:
+      image: fedora:41              # mesmo ecossistema do empacotamento RPM (J2)
+    steps:
+      # `git` antes do checkout: a imagem fedora:41 base e enxuta e nao traz git.
+      # Sem ele, actions/checkout cai no fallback por API REST e o clone fica sem
+      # `.git` (quebra qualquer passo que dependa de metadado de versao). Instalar
+      # aqui garante um checkout nativo e previsivel. ca-certificates entra junto
+      # para o curl/FetchContent confiarem nas CAs ao baixar nlohmann_json/gtest.
+      - name: Preparar container (git + CA roots)
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            git-core ca-certificates
+          update-ca-trust
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1            # build nao precisa de historico — clone raso
+          persist-credentials: false  # least privilege: token nao fica no .git
+
+      # Toolchain C++23 + deps de sistema (ADR-002: GUI/HTTP/keyring vem do SO via
+      # PkgConfig). nlohmann_json e googletest NAO entram aqui — sao baixados pelo
+      # FetchContent durante o configure (pinados por SHA256; exige internet, que o
+      # codeberg-small tem). `install_weak_deps=False` mantem a instalacao enxuta.
+      - name: Instalar dependencias de build
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake \
+            ninja-build \
+            gcc-c++ \
+            pkgconf-pkg-config \
+            gtkmm4.0-devel \
+            libadwaita-devel \
+            libcurl-devel \
+            libsecret-devel \
+            glib2-devel
+          # Sanidade: GCC tem que falar C++23 (std::expected nativo — ADR-007).
+          gcc --version
+          cmake --version
+
+      # Release de proposito: e o modo que liga o hardening de S4 (flags de
+      # fortificacao/otimizacao). Validar o build hardened no CI evita "so quebra
+      # no pacote". O configure tambem dispara o download das deps vendoradas.
+      - name: Configurar (CMake + Ninja, Release)
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compilar
+        run: |
+          set -euo pipefail
+          cmake --build build
+
+      # Hoje so o placeholder_test roda — o valor aqui e garantir que o WIRING do
+      # gtest (FetchContent + ctest discovery) esta de pe, para que os testes reais
+      # das proximas ondas tenham trilho pronto. `--output-on-failure` imprime o log
+      # do teste que quebrar; `-V` da o passo-a-passo no log do CI.
+      - name: Testes (ctest)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -V --output-on-failure

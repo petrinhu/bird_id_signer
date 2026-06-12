@@ -6,6 +6,8 @@
 #include <glibmm/dispatcher.h>
 #include <gtk/gtk.h>
 
+#include "core/interfaces/i_secret_store.h"
+
 // Camada Front (ADR-001): apenas UI, nenhum tipo de domínio.
 //
 // A janela é uma AdwApplicationWindow (libadwaita), que ainda não possui wrapper
@@ -23,7 +25,12 @@ public:
     // Cria e configura a janela vinculada à GtkApplication fornecida.
     // O ownership do GtkWidget* permanece com o toolkit; a aplicação o destrói
     // no fechamento. Esta classe apenas mantém o ponteiro para orquestração.
-    explicit MainWindow(GtkApplication* app);
+    //
+    // store: ISecretStore repassado ao SettingsDialog (G3) para ler/gravar o
+    // client_secret no keyring. Opcional — nullptr até a injeção do KeyringStore
+    // pela App class (Mid) na wave seguinte; o diálogo funciona sem persistência.
+    explicit MainWindow(GtkApplication* app,
+                        bids::core::ISecretStore* store = nullptr);
     ~MainWindow() = default;
 
     // Não copiável, não movível: detém um GtkWidget* e um Glib::Dispatcher
@@ -50,9 +57,14 @@ private:
     GtkWidget* m_view_stack{nullptr};
     View m_current_view{View::Login};
     Glib::Dispatcher m_dispatcher;
+    bids::core::ISecretStore* m_store{nullptr};  // para o SettingsDialog (G3)
 
     void setup_header_bar(GtkWidget* toolbar_view);
     void setup_view_stack(GtkWidget* toolbar_view);
+
+    // Callback do botão "Configurações": apresenta o SettingsDialog (G3).
+    // Estático (assinatura GCallback) e membro para acessar m_window/m_store.
+    static void on_settings_clicked(GtkButton* btn, gpointer data);
 
     // Widgets placeholder de cada view (substituídos em G2/G4/G7).
     static GtkWidget* make_login_placeholder();

@@ -9,6 +9,7 @@ add_library(bird_id_signer_platform STATIC
     redactor.cpp
     http_client.cpp
     keyring_store.cpp
+    bird_id_gateway.cpp
 )
 
 target_include_directories(bird_id_signer_platform PUBLIC

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui/MainWindow.h"
 
+#include <memory>
+
+#include "ui/SettingsDialog.h"
+
 namespace ui {
 
 namespace {
@@ -43,7 +47,8 @@ const char* view_name(View view) {
 
 }  // namespace
 
-MainWindow::MainWindow(GtkApplication* app) {
+MainWindow::MainWindow(GtkApplication* app, bids::core::ISecretStore* store)
+    : m_store{store} {
     m_window = adw_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(m_window), "Assinador Digital Bird-ID");
     gtk_window_set_default_size(GTK_WINDOW(m_window), 720, 540);
@@ -79,7 +84,30 @@ void MainWindow::setup_header_bar(GtkWidget* toolbar_view) {
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), about_btn);
     g_signal_connect(about_btn, "clicked", G_CALLBACK(on_about_clicked), m_window);
 
+    // Botão "Configurações" (G3) — abre o SettingsDialog. À esquerda do header.
+    GtkWidget* settings_btn =
+        gtk_button_new_from_icon_name("preferences-system-symbolic");
+    gtk_widget_set_tooltip_text(settings_btn, "Configurações");
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), settings_btn);
+    g_signal_connect(settings_btn, "clicked", G_CALLBACK(on_settings_clicked),
+                     this);
+
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
+}
+
+// static
+void MainWindow::on_settings_clicked(GtkButton* /*btn*/, gpointer data) {
+    auto* self = static_cast<MainWindow*>(data);
+
+    // O SettingsDialog é criado on-demand e apresentado modal. present() é
+    // assíncrono (a libadwaita só fecha o diálogo depois), então o objeto C++
+    // precisa sobreviver ao retorno desta função: um static local lhe dá
+    // lifetime de processo. Reabrir substitui a instância anterior (o diálogo
+    // antigo já foi fechado), evitando vazamento.
+    static std::unique_ptr<ui::SettingsDialog> dlg;
+    dlg = std::make_unique<ui::SettingsDialog>(GTK_WINDOW(self->m_window),
+                                               self->m_store);
+    dlg->present();
 }
 
 void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
