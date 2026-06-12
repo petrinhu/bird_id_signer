@@ -18,6 +18,8 @@ add_subdirectory(core)
 add_executable(bird_id_signer
     main.cpp
     ui/MainWindow.cpp
+    ui/SignView.cpp
+    ui/ProgressView.cpp
 )
 
 target_include_directories(bird_id_signer PRIVATE

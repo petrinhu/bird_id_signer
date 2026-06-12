@@ -7,9 +7,27 @@ namespace {
 
 // Nomes das páginas do AdwViewStack. View ↔ nome em um único lugar para manter
 // navigate_to() e a montagem do stack em sincronia.
-constexpr const char* kViewLoginName = "view-login";
-constexpr const char* kViewSignName = "view-sign";
+constexpr const char* kViewLoginName  = "view-login";
+constexpr const char* kViewSignName   = "view-sign";
 constexpr const char* kViewResultName = "view-result";
+
+// Abre o AdwAboutDialog com as informações do aplicativo.
+// Requer libadwaita >= 1.4 (adw_show_about_dialog, disponível desde 1.4;
+// adw_show_about_window foi depreciado na 1.6).
+static void on_about_clicked(GtkButton* /*btn*/, gpointer window) {
+    const char* developers[] = {"Petrus Silva Costa", nullptr};
+    adw_show_about_dialog(
+        GTK_WIDGET(window),
+        "application-name", "Bird-ID Signer",
+        "version",          "0.1.0-dev",
+        "comments",         "Assine documentos com certificado digital Bird-ID (ICP-Brasil).",
+        "website",          "https://codeberg.org/petrus/assinador_digital",
+        "issue-url",        "https://codeberg.org/petrus/assinador_digital/issues",
+        "license-type",     GTK_LICENSE_AGPL_3_0,
+        "copyright",        "\xC2\xA9 2026 Petrus Silva Costa",  // © em UTF-8
+        "developers",       developers,
+        nullptr);
+}
 
 const char* view_name(View view) {
     switch (view) {
@@ -54,6 +72,12 @@ void MainWindow::setup_header_bar(GtkWidget* toolbar_view) {
     // sessão (badge "Sessão · Xd" / "Sem sessão"); por ora fica vazio.
     GtkWidget* dynamic_title = adw_window_title_new("", "");
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), dynamic_title);
+
+    // Botão "Sobre" — abre AdwAboutDialog (G10).
+    GtkWidget* about_btn = gtk_button_new_from_icon_name("help-about-symbolic");
+    gtk_widget_set_tooltip_text(about_btn, "Sobre");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), about_btn);
+    g_signal_connect(about_btn, "clicked", G_CALLBACK(on_about_clicked), m_window);
 
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
 }

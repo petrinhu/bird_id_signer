@@ -95,6 +95,17 @@ public:
     // verificação — apenas troca a âncora de confiança (ADR-006).
     virtual void set_ca_info(std::string_view ca_path) = 0;
 
+    // S2 — Public-key pinning (ADR-006). sha256_b64 é o fingerprint SHA-256 do
+    // Subject Public Key Info (SPKI) do servidor, codificado em base64 padrão
+    // (ex.: "abc123=="). A implementação antepõe "sha256//" e configura
+    // CURLOPT_PINNEDPUBLICKEY no libcurl. Uma falha de pinning resulta em
+    // HttpError{TlsError} (CURLE_SSL_PINNEDPUBKEYNOTMATCH).
+    //
+    // String vazia desabilita o pinning (estado padrão — verificação TLS
+    // convencional segue ativa). Chamar antes de emitir requests; não é
+    // thread-safe em relação a calls concorrentes.
+    virtual void set_pinned_pubkey(std::string_view sha256_b64) = 0;
+
 protected:
     IHttpClient() = default;
     IHttpClient(const IHttpClient&) = default;

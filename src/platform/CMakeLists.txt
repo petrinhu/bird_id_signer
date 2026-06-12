@@ -8,12 +8,14 @@ add_library(bird_id_signer_platform STATIC
     logger.cpp
     redactor.cpp
     http_client.cpp
+    keyring_store.cpp
 )
 
 target_include_directories(bird_id_signer_platform PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/src          # para include de src/core/ (i_http_client.h) e src/shared/
     ${LIBCURL_INCLUDE_DIRS}
+    ${LIBSECRET_INCLUDE_DIRS}
 )
 
 target_link_libraries(bird_id_signer_platform PUBLIC

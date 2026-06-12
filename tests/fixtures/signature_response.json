@@ -1,0 +1,4 @@
+{
+  "certificate_alias": "CERTIFICADO TESTE:12345678900",
+  "signatures": [{ "id": "doc-1", "raw_signature": "dGVzdHNpZ25hdHVyZWJhc2U2NA==" }]
+}

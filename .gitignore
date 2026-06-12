@@ -204,3 +204,10 @@ vgcore.*
 # Relatorios ad-hoc de scan (saidas de --report-path em outros formatos).
 gitleaks-report.*
 *.gitleaks.json
+
+# ---> Excecoes: fixtures de teste sao dados simulados, nao credenciais reais.
+# Os globs acima (*token*, request*.json, etc.) capturam nomes de arquivos de
+# fixture cujo conteudo e inteiramente falso/mockado. A excecao abaixo os libera
+# explicitamente; qualquer novo arquivo em tests/fixtures/ que VA para o repo
+# deve ser verificado manualmente antes de ser adicionado (mock-data only).
+!tests/fixtures/*.json

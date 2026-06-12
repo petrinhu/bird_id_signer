@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// F2 — CurlHttpClient (Foundation / ADR-004, ADR-006). Ver http_client.h.
+// F2/F2b/S2 — CurlHttpClient (Foundation / ADR-004, ADR-005, ADR-006).
+// Ver http_client.h.
 
 #include "http_client.h"
 
-#include <atomic>
-#include <memory>
+#include <algorithm>
+#include <chrono>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include <curl/curl.h>
@@ -137,7 +140,9 @@ struct MimeGuard {
 
 struct CurlHttpClient::Impl {
     CURL* easy{nullptr};
-    std::string ca_info;  // vazio => usa o bundle padrão do sistema
+    std::string ca_info;        // vazio => usa o bundle padrão do sistema
+    std::string pinned_pubkey;  // S2: "sha256//<b64>" ou vazio (pinning desabilitado)
+    RetryPolicy retry_policy;   // F2b: espelhado de CurlHttpClient::retry_policy_
 
     Impl() {
         easy = curl_easy_init();
@@ -160,7 +165,8 @@ namespace {
 // aqui evita que algum método esqueça um hardening. Recebe os buffers/headers já
 // montados pelo chamador.
 void apply_common_opts(CURL* easy, std::string& resp_body, curl_slist* headers,
-                       const std::stop_token& stop, const std::string& ca_info) {
+                       const std::stop_token& stop, const std::string& ca_info,
+                       const std::string& pinned_pubkey) {
     // CURLOPT_URL já foi definido pelo método chamador (cada verbo monta a URL
     // NUL-terminada e a mantém viva pelo perform). Aqui só aplicamos as opções
     // comuns e de segurança.
@@ -180,6 +186,12 @@ void apply_common_opts(CURL* easy, std::string& resp_body, curl_slist* headers,
         // Só troca a âncora de confiança (CA interna do CESS homolog). NÃO
         // relaxa a verificação — VERIFYPEER/HOST seguem em 1/2.
         curl_easy_setopt(easy, CURLOPT_CAINFO, ca_info.c_str());
+    }
+    // S2 — Public-key pinning (ADR-006). Quando ativo, libcurl valida o SPKI
+    // do servidor contra o fingerprint; falha => CURLE_SSL_PINNEDPUBKEYNOTMATCH
+    // => HttpError{TlsError}. String vazia desabilita (sem pin adicional).
+    if (!pinned_pubkey.empty()) {
+        curl_easy_setopt(easy, CURLOPT_PINNEDPUBLICKEY, pinned_pubkey.c_str());
     }
 
     // --- Timeouts (sem espera infinita — ADR-004) ---
@@ -286,6 +298,29 @@ void CurlHttpClient::set_ca_info(std::string_view ca_path) {
     }
 }
 
+void CurlHttpClient::set_retry_policy(RetryPolicy p) noexcept {
+    // Espelha a política no membro público e no Impl (apply_common_opts lê impl_).
+    retry_policy_ = p;
+    if (impl_ != nullptr) {
+        impl_->retry_policy = p;
+    }
+}
+
+void CurlHttpClient::set_pinned_pubkey(std::string_view sha256_b64) {
+    // S2 (ADR-006): prepend "sha256//" para o formato esperado por
+    // CURLOPT_PINNEDPUBLICKEY. String vazia => desabilita o pin (sem hardcoded).
+    // Verificação TLS convencional permanece SEMPRE ativa independente deste campo.
+    if (impl_ == nullptr) {
+        return;
+    }
+    if (sha256_b64.empty()) {
+        impl_->pinned_pubkey.clear();
+    } else {
+        impl_->pinned_pubkey = "sha256//";
+        impl_->pinned_pubkey.append(sha256_b64);
+    }
+}
+
 std::expected<HttpResponse, HttpError> CurlHttpClient::get(
     std::string_view url, std::span<const std::string> extra_headers,
     std::stop_token stop) {
@@ -306,9 +341,73 @@ std::expected<HttpResponse, HttpError> CurlHttpClient::get(
 
     curl_easy_setopt(easy, CURLOPT_URL, url_str.c_str());
     curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);
-    apply_common_opts(easy, body, hdrs.list, stop, impl_->ca_info);
+    apply_common_opts(easy, body, hdrs.list, stop, impl_->ca_info,
+                      impl_->pinned_pubkey);
 
-    return perform(easy, std::move(body), stop);
+    // F2b — Retry com backoff exponencial + jitter, somente em GET idempotente,
+    // somente para erros de transporte transientes (Network / Timeout).
+    // 4xx/5xx são HttpResponse válidos — nunca disparam retry.
+    // POST nunca tem retry (não idempotente — ADR-005).
+    const RetryPolicy& rp = impl_->retry_policy;
+
+    // Gerador de jitter por instância de chamada (não precisa ser thread-safe;
+    // get() não é chamado concorrentemente no mesmo objeto CurlHttpClient).
+    std::default_random_engine rng{std::random_device{}()};
+    const int half_jitter = rp.initial_delay_ms / 4;
+    std::uniform_int_distribution<int> jitter_dist{-half_jitter, half_jitter};
+
+    auto result = perform(easy, std::move(body), stop);
+
+    for (int attempt = 0; attempt < rp.max_retries; ++attempt) {
+        // Só faz retry se o resultado é um HttpError transiente.
+        if (result.has_value()) {
+            break;  // HttpResponse (incluindo 4xx/5xx) => sem retry
+        }
+        const HttpErrorKind kind = result.error().kind;
+        if (kind != HttpErrorKind::Network && kind != HttpErrorKind::Timeout) {
+            break;  // TlsError, Cancelled, Other => sem retry
+        }
+
+        // Calcula delay: min(initial * 2^attempt + jitter, max_delay)
+        const long delay_base =
+            static_cast<long>(rp.initial_delay_ms) * (1L << attempt);
+        const long delay_ms =
+            std::min(delay_base + static_cast<long>(jitter_dist(rng)),
+                     static_cast<long>(rp.max_delay_ms));
+
+        // Verifica cancelamento ANTES de dormir.
+        if (stop.stop_requested()) {
+            return std::unexpected(
+                HttpError{HttpErrorKind::Cancelled,
+                          "cancelado antes do retry (attempt " +
+                              std::to_string(attempt + 1) + ")",
+                          0});
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+
+        // Verifica cancelamento DEPOIS de dormir (stop pode ter sido sinalizado
+        // durante o sleep).
+        if (stop.stop_requested()) {
+            return std::unexpected(
+                HttpError{HttpErrorKind::Cancelled,
+                          "cancelado durante backoff (attempt " +
+                              std::to_string(attempt + 1) + ")",
+                          0});
+        }
+
+        // Reaplica as opções e reexecuta (curl_easy_reset foi feito no início
+        // do método; aqui fazemos reset + reconfiguração limpa).
+        curl_easy_reset(easy);
+        std::string retry_body;
+        curl_easy_setopt(easy, CURLOPT_URL, url_str.c_str());
+        curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);
+        apply_common_opts(easy, retry_body, hdrs.list, stop, impl_->ca_info,
+                          impl_->pinned_pubkey);
+        result = perform(easy, std::move(retry_body), stop);
+    }
+
+    return result;
 }
 
 std::expected<HttpResponse, HttpError> CurlHttpClient::post_json(
@@ -340,7 +439,8 @@ std::expected<HttpResponse, HttpError> CurlHttpClient::post_json(
     curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE,
                      static_cast<long>(payload.size()));
     curl_easy_setopt(easy, CURLOPT_COPYPOSTFIELDS, payload.c_str());
-    apply_common_opts(easy, resp, hdrs.list, stop, impl_->ca_info);
+    apply_common_opts(easy, resp, hdrs.list, stop, impl_->ca_info,
+                      impl_->pinned_pubkey);
 
     return perform(easy, std::move(resp), stop);
 }
@@ -389,7 +489,8 @@ std::expected<HttpResponse, HttpError> CurlHttpClient::post_multipart(
 
     curl_easy_setopt(easy, CURLOPT_URL, url_str.c_str());
     curl_easy_setopt(easy, CURLOPT_MIMEPOST, mime.mime);
-    apply_common_opts(easy, resp, hdrs.list, stop, impl_->ca_info);
+    apply_common_opts(easy, resp, hdrs.list, stop, impl_->ca_info,
+                      impl_->pinned_pubkey);
 
     return perform(easy, std::move(resp), stop);
 }

@@ -1,0 +1,14 @@
+{
+  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
+  "status": 200,
+  "eot": true,
+  "documents": [{
+    "id": 0,
+    "original_file_name": "test.pdf",
+    "status": "PENDING",
+    "prepared_hash": "aabbccdd11223344556677889900aabb",
+    "prepared_checksum": "sha256:fixture",
+    "result": "",
+    "lifetime": 86400
+  }]
+}

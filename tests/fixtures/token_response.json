@@ -1,0 +1,8 @@
+{
+  "access_token": "test_access_token_abc123",
+  "expires_in": 259200,
+  "token_type": "bearer",
+  "scope": "signature_session",
+  "provider": "SOLUTIHOM",
+  "Authorization": "VCSchema dGVzdA=="
+}
