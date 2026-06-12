@@ -3,19 +3,62 @@
 #define BIRD_ID_SIGNER_UI_MAINWINDOW_H
 
 #include <adwaita.h>
+#include <glibmm/dispatcher.h>
+#include <gtk/gtk.h>
 
 // Camada Front (ADR-001): apenas UI, nenhum tipo de domínio.
 //
-// Esqueleto mínimo de F1. A janela é uma AdwApplicationWindow (libadwaita),
-// que ainda não possui wrapper gtkmm oficial — por isso é construída via a API
-// C. O item G1 (W2) expande a hierarquia de widgets (AdwViewStack, header,
-// telas de login/assinar/resultado) e liga o Glib::Dispatcher às threads.
+// A janela é uma AdwApplicationWindow (libadwaita), que ainda não possui wrapper
+// gtkmm oficial — por isso é construída via a API C. O Glib::Dispatcher (gtkmm)
+// é o canal thread-worker → main thread previsto no ADR-004: o worker chama
+// dispatcher().emit() e a main thread, conectada via dispatcher().connect(...),
+// atualiza a UI sem cruzar a fronteira de threads do GTK.
 namespace ui {
 
-// Cria a janela principal vinculada à GtkApplication fornecida.
-// Retorna a GtkWidget* da AdwApplicationWindow (ownership permanece com o
-// toolkit; a aplicação a destrói no fechamento).
-GtkWidget* create_main_window(GtkApplication* app);
+// Telas geridas pelo AdwViewStack. navigate_to() troca a página visível.
+enum class View { Login, Sign, Result };
+
+class MainWindow {
+public:
+    // Cria e configura a janela vinculada à GtkApplication fornecida.
+    // O ownership do GtkWidget* permanece com o toolkit; a aplicação o destrói
+    // no fechamento. Esta classe apenas mantém o ponteiro para orquestração.
+    explicit MainWindow(GtkApplication* app);
+    ~MainWindow() = default;
+
+    // Não copiável, não movível: detém um GtkWidget* e um Glib::Dispatcher
+    // (este último amarrado ao thread-default main context em que foi criado).
+    MainWindow(const MainWindow&) = delete;
+    MainWindow& operator=(const MainWindow&) = delete;
+
+    // Apresenta a janela ao usuário.
+    void present();
+
+    // Navega para uma view trocando a página visível do AdwViewStack.
+    void navigate_to(View view);
+
+    // GtkWidget* da janela (para gtk_window_present etc.).
+    GtkWidget* widget() const { return m_window; }
+
+    // Dispatcher para comunicação thread-worker → main thread.
+    //   Worker:      main_window.dispatcher().emit();
+    //   Main thread: main_window.dispatcher().connect([this]{ update_ui(); });
+    Glib::Dispatcher& dispatcher() { return m_dispatcher; }
+
+private:
+    GtkWidget* m_window{nullptr};
+    GtkWidget* m_view_stack{nullptr};
+    View m_current_view{View::Login};
+    Glib::Dispatcher m_dispatcher;
+
+    void setup_header_bar(GtkWidget* toolbar_view);
+    void setup_view_stack(GtkWidget* toolbar_view);
+
+    // Widgets placeholder de cada view (substituídos em G2/G4/G7).
+    static GtkWidget* make_login_placeholder();
+    static GtkWidget* make_sign_placeholder();
+    static GtkWidget* make_result_placeholder();
+};
 
 }  // namespace ui
 

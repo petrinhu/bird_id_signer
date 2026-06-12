@@ -1,0 +1,38 @@
+# pre-commit — hooks locais do bird_id_signer  (item S3)
+# Roda ANTES de cada commit; falha = commit bloqueado (fail-secure).
+#
+# Setup (uma vez por clone):
+#   pip install --user pre-commit      # ou: pipx install pre-commit
+#   pre-commit install                 # instala o git hook em .git/hooks/pre-commit
+#
+# gitleaks: o hook abaixo baixa/compila o binario via pre-commit. Se preferir o
+# binario do sistema (recomendado no Fedora, ja empacotado):
+#   sudo dnf install gitleaks          # Fedora 44: gitleaks 8.30.x
+# Rodar manualmente em todos os arquivos (sem commitar):
+#   pre-commit run --all-files
+#
+# Versoes (rev) FIXADAS por tag imutavel e auditadas em 2026-06-12:
+#   - gitleaks            v8.30.1  (latest)
+#   - pre-commit-hooks    v6.0.0   (latest)
+# Atualizar com cautela: `pre-commit autoupdate` propoe novas tags; revisar
+# changelog antes de aceitar (uma dep de hook tambem e supply chain).
+
+repos:
+  # --- Secret scanning (camada 2 do controle de 3; ver .gitleaks.toml) -------
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        args: ["--config", ".gitleaks.toml"]
+
+  # --- Higiene de arquivo e guard-rails de tamanho --------------------------
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        # Bloqueia arquivos > 500 KB. Evita commit acidental de PDF de teste,
+        # core dump ou binario que tambem poderia carregar PII/segredo.
+        args: ["--maxkb=500"]

@@ -1,0 +1,78 @@
+# gitleaks — configuracao de secret scanning do bird_id_signer  (item S3)
+#
+# CONTEXTO DE RISCO: este repo tem remote PUBLICO (Codeberg) e fica numa pasta
+# de sincronizacao em nuvem (IDrive). Vazamento de segredo aqui escapa por DUAS
+# vias. O app manipula client_secret, access_token, OTP, raw_signature e cadeia
+# PEM — exatamente o material que o gitleaks existe para barrar.
+#
+# POSTURA (defense in depth): este arquivo e a 2a camada de um controle em 3:
+#   1. .gitignore        — impede que o arquivo-segredo seja stageado
+#   2. .gitleaks.toml    — varre o CONTEUDO do que foi stageado (este arquivo)
+#   3. CI security.yml   — varre o historico completo no servidor (fail-secure)
+# As allowlists abaixo sao MINIMAS e ESCOPADAS de proposito: cada exececao
+# casa por path-especifico ou por (path AND regex), nunca por regex global —
+# um allowlist amplo demais e um buraco que mascara o segredo real de amanha.
+#
+# Reauditar localmente:
+#   gitleaks detect --source . --config .gitleaks.toml --no-banner
+# Atualizar a versao do detector: ver rev do hook em .pre-commit-config.yaml.
+
+title = "bird_id_signer gitleaks config"
+
+# Herda os ~165 detectors embutidos do gitleaks (AWS, GCP, JWT generico, PEM,
+# generic-api-key etc.). NUNCA partir de regras vazias — secure-by-default.
+[extend]
+useDefault = true
+
+# ---------------------------------------------------------------------------
+# Allowlist 1 — PAYLOADS-EXEMPLO EM DOCUMENTACAO
+# CLAUDE.md / README.md / docs/ carregam exemplos didaticos de access_token,
+# raw_signature (base64), "Authorization: VCSchema ..." e corpos de request.
+# Sao ILUSTRACOES de contrato de API, nao credenciais vivas. Escopado por path:
+# qualquer match DENTRO desses arquivos e ignorado; fora deles, nao.
+# *.example/*.sample/*.template = arquivos-modelo, por definicao sem segredo real.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Payloads-exemplo em documentacao e arquivos-modelo (nao sao segredos vivos)"
+paths = [
+    '''CLAUDE\.md''',
+    '''README\.md''',
+    '''docs/.*''',
+    '''.*\.example$''',
+    '''.*\.sample$''',
+    '''.*\.template$''',
+]
+
+# ---------------------------------------------------------------------------
+# Allowlist 2 — SHA-256/SHA-1 DE COMMITS DO FetchContent (apenas no CMakeLists)
+# O CMakeLists.txt pina deps por commit SHA-40 + URL_HASH SHA-256 (ADR-002).
+# Esses hashes parecem "high-entropy secret" para o generic detector.
+# IMPORTANTE: condition="AND" amarra o regex AO ARQUIVO. Um SHA-40 solto em
+# qualquer outro arquivo (ex.: um SHA-1 que na verdade e um access_token de 40
+# hex do Bird-ID) CONTINUA sendo flagrado. Um regex global aqui seria um furo.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Commit SHA-1 (40 hex) e URL_HASH SHA-256 de FetchContent — somente no CMakeLists.txt"
+condition = "AND"
+paths = [
+    '''CMakeLists\.txt''',
+]
+regexes = [
+    '''[0-9a-f]{40}''',   # commit SHA-1 do tarball pinado
+    '''[0-9a-f]{64}''',   # URL_HASH SHA256= do tarball pinado
+]
+
+# ---------------------------------------------------------------------------
+# Allowlist 3 — OIDs DE ALGORITMO CRIPTOGRAFICO
+# OIDs como 2.16.840.1.101.3.4.2.1 (SHA-256) aparecem em payloads de assinatura
+# e disparam alguns detectors numericos. Sao constantes publicas do X.509/PKCS,
+# nao segredos. Casado por valor (match), entao so silencia o que e de fato OID.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "OIDs de algoritmo (SHA-256/384/512 etc.) — constantes publicas, nao segredos"
+regexTarget = "match"
+regexes = [
+    '''2\.16\.840\.1\.101\.3\.4\.[0-9.]+''',   # NIST hashAlgs (SHA-2 family)
+    '''1\.2\.840\.113549\.1\.[0-9.]+''',        # PKCS (RSA, CMS)
+    '''1\.2\.840\.10045\.[0-9.]+''',            # ANSI X9.62 (ECDSA)
+]

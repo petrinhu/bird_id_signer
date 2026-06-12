@@ -1,8 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Executável principal. Nesta etapa (F1) só agrega a Front mínima (G1 expande).
-# As demais camadas (app/ Mid, core/ Back, platform/ Foundation) entram como
-# bibliotecas próprias quando seus itens forem implementados (F2–F8, A*, C*, I1).
+# Executável principal e suas dependências por camada (ADR-001):
+#
+#   shared/   — vocabulary types neutros (SecureString)
+#   platform/ — Foundation: mecanismos (CurlHttpClient, Logger, Redactor)
+#   core/     — Back: contratos de porta (interfaces/*.h) — INTERFACE lib
+#   app/      — Mid: orquestrador I1 (entra em W4)
+#   ui/       — Front: gtkmm + libadwaita
+#
+# Ordem de add_subdirectory: shared antes de platform (platform linka shared),
+# core antes de app/ui (ambos dependem das interfaces).
+
+add_subdirectory(shared)
+add_subdirectory(platform)
+add_subdirectory(core)
 
 add_executable(bird_id_signer
     main.cpp
@@ -12,8 +23,7 @@ add_executable(bird_id_signer
 target_include_directories(bird_id_signer PRIVATE
     ${GTKMM_INCLUDE_DIRS}
     ${LIBADWAITA_INCLUDE_DIRS}
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src          # permite #include "shared/...", "platform/...", "core/..."
 )
 
 target_link_directories(bird_id_signer PRIVATE
@@ -22,6 +32,9 @@ target_link_directories(bird_id_signer PRIVATE
 )
 
 target_link_libraries(bird_id_signer PRIVATE
+    bird_id_signer_shared
+    bird_id_signer_platform
+    bird_id_signer_core
     ${GTKMM_LIBRARIES}
     ${LIBADWAITA_LIBRARIES}
     nlohmann_json::nlohmann_json

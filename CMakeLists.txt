@@ -77,13 +77,54 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json googletest)
 
 # ---------------------------------------------------------------------------
-# S4 — hardening flags (implementado em W2/S4, build release).
-# Placeholder intencional: estas flags entram em CMAKE_CXX_FLAGS_RELEASE e nos
-# targets de produção quando S4 for executado.
-#   -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection
-#   -D_GLIBCXX_ASSERTIONS -fPIE -pie
-#   -Wl,-z,relro,-z,now,-z,noexecstack -fcf-protection=full
+# S4 — Hardening de build. SÓ em Release/RelWithDebInfo (single-config: Ninja/Make).
+#
+# NUNCA em Debug, por dois motivos concretos:
+#   1. -D_FORTIFY_SOURCE=3 só tem efeito com otimização (-O1+). Em Debug (-O0) o
+#      GCC silenciosamente ignora as checagens de fortify (warning, sem erro) —
+#      ou seja, é ruído sem ganho.
+#   2. -pie/-fPIE e o stack-protector interferem com a instrumentação de ASan;
+#      sanitizers devem rodar em Debug (ver ENABLE_SANITIZERS abaixo).
+#
+# Aplicado via add_compile_options/add_link_options (não CMAKE_CXX_FLAGS) para
+# escopar APENAS os nossos targets, sem poluir as deps vendoradas via FetchContent.
+#
+# As flags são embutidas no ELF e verificáveis: readelf -d (BIND_NOW),
+# readelf -l (GNU_RELRO, GNU_STACK sem RWE), checksec/hardening-check.
+#   -D_FORTIFY_SOURCE=3      buffer overflow checks em libc (memcpy/strcpy/...)
+#   -fstack-protector-strong canários de pilha em funções com buffers/arrays
+#   -fstack-clash-protection prova de toque de página por página (anti stack-clash)
+#   -D_GLIBCXX_ASSERTIONS    pré-condições da libstdc++ (bounds em at(), etc.)
+#   -fPIE / -pie             ASLR do executável (PIE)
+#   -fcf-protection=full     Intel CET — IBT + shadow stack (control-flow integrity)
+#   -Wl,-z,relro -Wl,-z,now  Full RELRO: GOT read-only após resolução (bind-now)
+#   -Wl,-z,noexecstack       pilha não-executável (defesa em profundidade W^X)
 # ---------------------------------------------------------------------------
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")
+    add_compile_options(
+        -D_FORTIFY_SOURCE=3
+        -fstack-protector-strong
+        -fstack-clash-protection
+        -D_GLIBCXX_ASSERTIONS
+        -fPIE
+        -fcf-protection=full
+    )
+    add_link_options(
+        -pie
+        -Wl,-z,relro
+        -Wl,-z,now
+        -Wl,-z,noexecstack
+    )
+    # ENABLE_SANITIZERS é destinado a Debug. Permitido combinar com Release, mas
+    # avisamos: -pie + stack-protector podem conflitar com a instrumentação ASan.
+    if(ENABLE_SANITIZERS)
+        message(WARNING
+            "S4: ENABLE_SANITIZERS=ON junto com ${CMAKE_BUILD_TYPE}. As flags de "
+            "hardening (-pie, -fstack-protector-strong) podem conflitar com a "
+            "instrumentação do AddressSanitizer. Para sanitizers, use "
+            "-DCMAKE_BUILD_TYPE=Debug.")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Sanitizers para desenvolvimento (ASan + UBSan). Opt-in; nunca em release.

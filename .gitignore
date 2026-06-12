@@ -50,14 +50,14 @@ CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
-install_manifest.txt 
+install_manifest.txt
 compile_commands.json
 
 # Temporary files
-*.tmp 
-*.log 
-*.bak 
-*.swp 
+*.tmp
+*.log
+*.bak
+*.swp
 
 # vcpkg
 vcpkg_installed/
@@ -122,6 +122,10 @@ secring.*
 *secret*
 *credential*
 *password*
+# Exceção: headers de interface C++ com "secret"/"credential"/"password" no nome
+# são fontes públicos (ISomethingStore pattern), não credenciais.
+!*.h
+!*.hpp
 *passwd*
 *.otp
 client_secret*
@@ -191,3 +195,12 @@ curl-trace*
 *.dmp
 vgcore.*
 
+# ---> Secret-scanning: baseline do gitleaks (S3).
+# Gerado LOCALMENTE por `gitleaks detect ... --report-path .gitleaks-baseline.json`.
+# Lista findings conhecidos/aceitos do estado atual; e artefato de maquina, nao
+# fonte de verdade — cada dev/CI regenera. Versiona-lo arriscaria "congelar" um
+# segredo aceito por engano. A fonte versionada e .gitleaks.toml (as allowlists).
+.gitleaks-baseline.json
+# Relatorios ad-hoc de scan (saidas de --report-path em outros formatos).
+gitleaks-report.*
+*.gitleaks.json

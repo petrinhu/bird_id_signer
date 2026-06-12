@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+
+// IBirdIdGateway — porta para o Bird-ID Cloud API (Back / ADR-001).
+//
+// Cobre as operações do fluxo principal contra https://api.birdid.com.br/v0:
+//   - pwd_authorize ............ POST /v0/oauth/pwd_authorize     (CPF+OTP → token)
+//   - sign_hash ................ POST /v0/oauth/signature         (hash → raw_signature)
+//   - user_discovery ........... POST /v0/oauth/user-discovery    (CPF → provider/slots)
+//   - certificate_discovery .... GET  /v0/oauth/certificate-discovery (lista certs)
+//
+// Implementação concreta: A2/A4/A5 na Foundation, herdando IHttpClient (F2).
+// Test double: BirdIdGatewayFake (F4b), sem rede.
+//
+// --- ADR-001 (resolvido) ----------------------------------------------------
+// SecureString reside em src/shared/ (camada neutra — acessível por todos os
+// layers sem criar ciclo de dependência). Back inclui "shared/secure_string.h"
+// diretamente — sem violar ADR-001.
+// ---------------------------------------------------------------------------
+
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "shared/secure_string.h"
+
+namespace bids::core {
+
+using bids::shared::SecureString;
+
+// Erro de aplicação do Bird-ID Cloud (HTTP completou, mas a resposta indica
+// falha de negócio/autorização). Falhas de transporte (rede/TLS/timeout) chegam
+// como HttpError no IHttpClient e são traduzidas para ApiError pela
+// implementação. message/body são sanitizáveis: NUNCA devem conter access_token,
+// client_secret, otp, raw_signature ou PEM em claro (ADR-006).
+struct ApiError {
+    int status_code{0};   // status HTTP observado (0 = pré-transporte)
+    std::string message;  // resumo humano e acionável
+    std::string body;     // corpo bruto (ou trecho) para diagnóstico, já sanitizado
+};
+
+// ---- pwd_authorize --------------------------------------------------------
+
+struct PwdAuthorizeRequest {
+    std::string client_id;          // id da aplicação (não secreto)
+    SecureString client_secret;     // secret da aplicação (ADR-006)
+    std::string cpf;                 // CPF (11) ou CNPJ (14) dígitos; PII → mascarar em log
+    SecureString otp;                // OTP do Bird-ID; NUNCA persiste (ADR-006)
+    std::string scope{"signature_session"};  // ADR-008: reutilizável p/ desktop
+    int lifetime{604800};            // segundos (máx 7d PF / 30d PJ); default 7d
+    std::string provider;            // alias do provider (opcional; via user_discovery)
+
+    // Move-only: contém SecureString (move-only). Impede cópia acidental de
+    // segredos; o chamador constrói e move o request para o gateway.
+    PwdAuthorizeRequest() = default;
+    PwdAuthorizeRequest(PwdAuthorizeRequest&&) noexcept = default;
+    PwdAuthorizeRequest& operator=(PwdAuthorizeRequest&&) noexcept = default;
+    PwdAuthorizeRequest(const PwdAuthorizeRequest&) = delete;
+    PwdAuthorizeRequest& operator=(const PwdAuthorizeRequest&) = delete;
+};
+
+struct PwdAuthorizeResponse {
+    SecureString access_token;     // bearer de sessão (ADR-006: vai p/ keyring)
+    int expires_in{0};             // validade em segundos (compõe expires_at)
+    std::string provider;          // provider efetivamente resolvido
+    std::string authorization;     // header "VCSchema ..." p/ falar com o CESS
+
+    PwdAuthorizeResponse() = default;
+    PwdAuthorizeResponse(PwdAuthorizeResponse&&) noexcept = default;
+    PwdAuthorizeResponse& operator=(PwdAuthorizeResponse&&) noexcept = default;
+    PwdAuthorizeResponse(const PwdAuthorizeResponse&) = delete;
+    PwdAuthorizeResponse& operator=(const PwdAuthorizeResponse&) = delete;
+};
+
+// ---- sign_hash ------------------------------------------------------------
+
+// OID do algoritmo de hash SHA-256 (default usado no fluxo).
+inline constexpr std::string_view kOidSha256 = "2.16.840.1.101.3.4.2.1";
+
+struct SignHashRequest {
+    SecureString access_token;       // bearer da sessão ativa (ADR-006)
+    std::string certificate_alias;   // alias do certificado (de certificate_discovery)
+    std::string hash;                // hex do prepared_hash vindo do CESS (C3)
+    std::string hash_algorithm{std::string(kOidSha256)};  // OID; default SHA-256
+    std::string signature_format{"CMS"};  // "CMS" (detached, p/ join) ou "RAW"
+
+    SignHashRequest() = default;
+    SignHashRequest(SignHashRequest&&) noexcept = default;
+    SignHashRequest& operator=(SignHashRequest&&) noexcept = default;
+    SignHashRequest(const SignHashRequest&) = delete;
+    SignHashRequest& operator=(const SignHashRequest&) = delete;
+};
+
+struct SignHashResponse {
+    std::string certificate_alias;  // alias ecoado pelo Bird-ID
+    SecureString raw_signature;     // base64 da assinatura (ADR-006: segredo)
+
+    SignHashResponse() = default;
+    SignHashResponse(SignHashResponse&&) noexcept = default;
+    SignHashResponse& operator=(SignHashResponse&&) noexcept = default;
+    SignHashResponse(const SignHashResponse&) = delete;
+    SignHashResponse& operator=(const SignHashResponse&) = delete;
+};
+
+// ---- user_discovery -------------------------------------------------------
+
+struct UserSlot {
+    std::string slot_alias;   // alias do provider/slot p/ preencher provider no login
+    std::string label;        // rótulo legível do certificado
+};
+
+struct UserDiscoveryResponse {
+    std::vector<UserSlot> slots;
+};
+
+// ---- certificate_discovery ------------------------------------------------
+
+struct CertificateInfo {
+    std::string alias;  // alias do certificado (entra em sign_hash/CESS)
+    std::string pem;    // PEM do certificado/cadeia (ADR-006: mascarar em log)
+};
+
+struct CertificateDiscoveryResponse {
+    std::vector<CertificateInfo> certificates;
+};
+
+// ---------------------------------------------------------------------------
+
+class IBirdIdGateway {
+public:
+    virtual ~IBirdIdGateway() = default;
+
+    // POST /v0/oauth/pwd_authorize. Autentica CPF+OTP e abre a sessão.
+    [[nodiscard]] virtual std::expected<PwdAuthorizeResponse, ApiError>
+    pwd_authorize(const PwdAuthorizeRequest& request) = 0;
+
+    // POST /v0/oauth/signature. Assina o prepared_hash do documento.
+    [[nodiscard]] virtual std::expected<SignHashResponse, ApiError>
+    sign_hash(const SignHashRequest& request) = 0;
+
+    // POST /v0/oauth/user-discovery. Descobre o provider/slots de um CPF/CNPJ.
+    // Operação read-only; não exige sessão.
+    [[nodiscard]] virtual std::expected<UserDiscoveryResponse, ApiError>
+    user_discovery(std::string_view cpf_cnpj) = 0;
+
+    // GET /v0/oauth/certificate-discovery. Lista certificados da sessão ativa.
+    // access_token por const& (a sessão segue de posse do chamador).
+    [[nodiscard]] virtual std::expected<CertificateDiscoveryResponse, ApiError>
+    certificate_discovery(const SecureString& access_token) = 0;
+
+protected:
+    IBirdIdGateway() = default;
+    IBirdIdGateway(const IBirdIdGateway&) = default;
+    IBirdIdGateway(IBirdIdGateway&&) = default;
+    IBirdIdGateway& operator=(const IBirdIdGateway&) = default;
+    IBirdIdGateway& operator=(IBirdIdGateway&&) = default;
+};
+
+}  // namespace bids::core

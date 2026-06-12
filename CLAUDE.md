@@ -30,7 +30,7 @@ O fluxo completo é: autenticar usuário → preparar documento no CESS (gera ha
 
 Decisões aprovadas pelo líder supremo (petrus) via AskUserQuestion. **Fonte canônica detalhada: o bloco de ADRs no header de `TODO.md`** (hub-and-spoke — não duplicar). Resumo de referência:
 
-- **ADR-001 Camadas** — 4 camadas com inversão de dependência: Front (`src/ui/`) / Mid (`src/app/`) / Back (`src/core/`) / Foundation (`src/platform/`). Modelos de domínio no **Back**, sem plataforma; orquestrador no **Mid**, sem gtkmm (progresso via callback → `Glib::Dispatcher`); Foundation só mecanismo (adapters libcurl/libsecret, `Redactor`, `secure_zero`).
+- **ADR-001 Camadas** — 4 camadas + vocabulário neutro: Front (`src/ui/`) / Mid (`src/app/`) / Back (`src/core/`) / Foundation (`src/platform/`) / **Shared (`src/shared/`)** — camada neutra acessível por todos os layers sem ciclo de dependência (vocabulary types como `SecureString`). Modelos de domínio no **Back**, sem plataforma; orquestrador no **Mid**, sem gtkmm (progresso via callback → `Glib::Dispatcher`); Foundation só mecanismo (adapters libcurl/libsecret, `Redactor`).
 - **ADR-002 Deps** — CMake `FetchContent` (pin por **commit SHA**/`URL_HASH`) + PkgConfig (gtkmm/libadwaita/libcurl/libsecret de sistema; nlohmann/json + gtest via `FetchContent`).
 - **ADR-003 JSON** — nlohmann/json.
 - **ADR-004 Threading** — `std::thread` + `Glib::Dispatcher`; cancelamento cooperativo via `std::stop_source`/`std::stop_token` propagado ao `CURLOPT_XFERINFOFUNCTION`; timeouts connect/read.
@@ -46,7 +46,7 @@ Decisões aprovadas pelo líder supremo (petrus) via AskUserQuestion. **Fonte ca
 
 ## API Bird-ID Cloud — Referência Completa
 
-Base URL produção: `https://api.birdid.com.br/v0`  
+Base URL produção: `https://api.birdid.com.br/v0`
 Base URL homologação: `https://apihom.birdid.com.br/v0`
 
 ### Autenticação — Password Grant (fluxo desktop)

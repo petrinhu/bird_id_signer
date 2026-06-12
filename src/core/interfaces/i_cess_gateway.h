@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+
+// ICessGateway — porta para o CESS (Back / ADR-001).
+//
+// Servidor local (http://cess.local) ou homologação
+// (https://cess.lab.vaultid.com.br). Cobre o ciclo de preparação/junção:
+//   - create_transaction .... POST /signature-service                 → tcn
+//   - upload_document ....... POST /file-transfer/<tcn>/eot/<sig_id>   (multipart)
+//   - get_transaction ....... GET  /signature-service/<tcn>           → prepared_hash
+//   - join_signature ........ POST /join-signature/<tcn>
+//   - download_document ..... GET  /file-transfer/<tcn>/<doc_id>       (salva em disco)
+//   - revoke_session ........ POST /revoke
+//
+// Implementação concreta: A3/C1–C6 na Foundation, herdando IHttpClient (F2).
+// Test double: CessGatewayFake (F4b), sem rede.
+//
+// --- NOTA DE CONTRATO (toleração 2xx) --------------------------------------
+// GET /signature-service/<tcn> retorna HTTP 201 (não 200) — anomalia do CESS a
+// confirmar em homologação (ver C3). A IMPLEMENTAÇÃO concreta deve aceitar TODA
+// a família 2xx como sucesso e logar o status exato; esta porta de domínio não
+// expõe o status HTTP cru (devolve o struct já parseado). Mesmo cuidado vale
+// para os demais endpoints (POSTs respondem 201).
+//
+// --- ADR-001 (resolvido) ----------------------------------------------------
+// SecureString reside em src/shared/ (camada neutra). Back inclui
+// "shared/secure_string.h" sem criar dependência de Foundation — ADR-001 limpo.
+// ---------------------------------------------------------------------------
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "shared/secure_string.h"
+
+namespace bids::core {
+
+using bids::shared::SecureString;
+
+// Erro de aplicação do CESS (HTTP completou; resposta indica falha). Falhas de
+// transporte chegam como HttpError no IHttpClient. message/body sanitizados
+// (sem raw_signature/access_token/PEM em claro — ADR-006).
+struct CessError {
+    int status_code{0};
+    std::string message;
+    std::string body;
+};
+
+// Tipo de assinatura do documento. Sum type explícito em vez de string mágica:
+// o chamador (G4) escolhe e a implementação (C1) mapeia para o campo "type" do
+// CESS. Os três primeiros são o escopo principal do app; os demais existem para
+// completude do contrato do CESS.
+enum class DocumentType {
+    PdfSignature,   // "PDFSignature" — PDF ≥ 1.3, assinatura PAdES integrada
+    CmsAttached,    // "CMS-attached"  — qualquer arquivo, conteúdo anexado
+    CmsDetached,    // "CMS-detached"  — qualquer arquivo, assinatura separada
+    CAdESAttached,  // "CAdES-attached"
+    CAdESDetached,  // "CAdES-detached"
+    PAdES,          // "PAdES"
+    XAdES,          // "XAdES" — XML
+};
+
+// Opções de assinatura visível (apenas para PdfSignature/PAdES — G9). Toda a
+// struct é opcional no create_transaction; quando ausente, assinatura invisível.
+struct SignatureSettings {
+    std::string id{"default"};   // id do signature_setting
+    std::string contact;          // ex.: telefone
+    std::string location;         // ex.: "São Paulo, SP"
+    std::string reason;           // ex.: "Aprovação"
+    bool visible{true};           // visible_signature
+    int sign_page{1};             // visible_sign_page (1-based)
+    int sign_x{0};                // visible_sign_x
+    int sign_y{0};                // visible_sign_y
+    int sign_width{0};            // visible_sign_width
+    int sign_height{0};           // visible_sign_height
+    std::string image_data_uri;   // "data:image/png;base64,..." da rubrica (opcional)
+};
+
+// ---- create_transaction ---------------------------------------------------
+
+struct CreateTransactionRequest {
+    std::string certificate_alias;
+    DocumentType type{DocumentType::PdfSignature};
+    std::string hash_algorithm{"SHA256"};
+    std::string policy{"AD_RB"};  // default (ver S7 p/ política definitiva)
+    std::optional<SignatureSettings> signature_settings{};  // só faz sentido p/ PDF
+};
+
+struct CreateTransactionResponse {
+    std::string tcn;                // Transaction Control Number (UUID)
+    std::string certificate_alias;  // ecoado pelo CESS
+};
+
+// ---- upload_document ------------------------------------------------------
+
+struct UploadResult {
+    bool eot{false};            // end-of-transfer confirmado pelo CESS
+    std::string executed_mode;  // ex.: "batch"
+};
+
+// ---- get_transaction ------------------------------------------------------
+
+// Documento dentro de uma transação. prepared_hash é o hex a enviar ao Bird-ID
+// (sign_hash). result/prepared_result são URLs servidas pelo CESS.
+struct CessDocument {
+    int id{0};
+    std::string original_file_name;
+    std::string status;            // "SIGNED", "PENDING", ...
+    std::string prepared_hash;     // hex p/ assinar no Bird-ID (vazio até preparar)
+    std::string prepared_checksum; // checksum do documento preparado
+    std::string result;            // URL do resultado (download) quando disponível
+};
+
+struct TransactionStatus {
+    std::string tcn;
+    int status{0};                  // status numérico do CESS (ex.: 200 no corpo)
+    bool eot{false};
+    std::vector<CessDocument> documents;
+};
+
+// ---- join_signature -------------------------------------------------------
+
+// Par (documento, assinatura) para junção. raw_signature é a base64 retornada
+// pelo Bird-ID (segredo — ADR-006).
+struct SignaturePart {
+    int doc_id{0};
+    SecureString raw_signature;
+
+    SignaturePart() = default;
+    explicit SignaturePart(int id) : doc_id(id) {}
+    SignaturePart(SignaturePart&&) noexcept = default;
+    SignaturePart& operator=(SignaturePart&&) noexcept = default;
+    SignaturePart(const SignaturePart&) = delete;
+    SignaturePart& operator=(const SignaturePart&) = delete;
+};
+
+struct JoinSignatureRequest {
+    std::vector<SignaturePart> parts;      // move-only (SecureString dentro)
+    std::vector<std::string> certificates; // PEM(s) da cadeia, URL-encoded na impl.
+
+    JoinSignatureRequest() = default;
+    JoinSignatureRequest(JoinSignatureRequest&&) noexcept = default;
+    JoinSignatureRequest& operator=(JoinSignatureRequest&&) noexcept = default;
+    JoinSignatureRequest(const JoinSignatureRequest&) = delete;
+    JoinSignatureRequest& operator=(const JoinSignatureRequest&) = delete;
+};
+
+// ---------------------------------------------------------------------------
+
+class ICessGateway {
+public:
+    virtual ~ICessGateway() = default;
+
+    // POST /signature-service. Cria a transação e devolve o tcn.
+    [[nodiscard]] virtual std::expected<CreateTransactionResponse, CessError>
+    create_transaction(const CreateTransactionRequest& request) = 0;
+
+    // POST /file-transfer/<tcn>/eot/<sig_id>. Faz upload (multipart) de um
+    // arquivo do disco. sig_id default "default"; file_path por const ref de
+    // string (a porta de domínio não depende de <filesystem> — a implementação
+    // converte; o IHttpClient é quem recebe std::filesystem::path).
+    [[nodiscard]] virtual std::expected<UploadResult, CessError>
+    upload_document(std::string_view tcn,
+                    std::string_view file_path,
+                    std::string_view sig_id = "default") = 0;
+
+    // GET /signature-service/<tcn>. Lê o estado e o prepared_hash. Tolera 2xx
+    // (ver nota de contrato no topo).
+    [[nodiscard]] virtual std::expected<TransactionStatus, CessError>
+    get_transaction(std::string_view tcn) = 0;
+
+    // POST /join-signature/<tcn>. Junta a(s) assinatura(s) ao documento.
+    [[nodiscard]] virtual std::expected<TransactionStatus, CessError>
+    join_signature(std::string_view tcn, const JoinSignatureRequest& request) = 0;
+
+    // GET /file-transfer/<tcn>/<doc_id>. Baixa o arquivo assinado e salva em
+    // dest_path. A implementação aplica anti path-traversal na borda (C6/S5).
+    // Retorna void: o efeito é o arquivo gravado.
+    [[nodiscard]] virtual std::expected<void, CessError>
+    download_document(std::string_view tcn,
+                      int doc_id,
+                      std::string_view dest_path) = 0;
+
+    // POST /revoke. Revoga a sessão (logout). access_token por const&.
+    [[nodiscard]] virtual std::expected<void, CessError>
+    revoke_session(const SecureString& access_token) = 0;
+
+protected:
+    ICessGateway() = default;
+    ICessGateway(const ICessGateway&) = default;
+    ICessGateway(ICessGateway&&) = default;
+    ICessGateway& operator=(const ICessGateway&) = default;
+    ICessGateway& operator=(ICessGateway&&) = default;
+};
+
+}  // namespace bids::core
