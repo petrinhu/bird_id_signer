@@ -58,6 +58,8 @@ private:
     View m_current_view{View::Login};
     Glib::Dispatcher m_dispatcher;
     bids::core::ISecretStore* m_store{nullptr};  // para o SettingsDialog (G3)
+    GtkWidget* m_dynamic_title{nullptr};  // AdwWindowTitle: badge de sessão (G8)
+    GtkWidget* m_logout_btn{nullptr};     // botão de logout (G8)
 
     void setup_header_bar(GtkWidget* toolbar_view);
     void setup_view_stack(GtkWidget* toolbar_view);
@@ -65,6 +67,16 @@ private:
     // Callback do botão "Configurações": apresenta o SettingsDialog (G3).
     // Estático (assinatura GCallback) e membro para acessar m_window/m_store.
     static void on_settings_clicked(GtkButton* btn, gpointer data);
+
+    // G8 — indicador de sessão e logout.
+    //
+    // check_session_on_startup: lê o access_token do keyring, valida expires_at e
+    // atualiza o badge; sessão válida navega direto para a tela de assinar.
+    // update_session_badge: escreve o subtítulo do AdwWindowTitle ("Sessão · Xd"
+    // ou "Sem sessão"). on_logout_clicked: remove o token e volta ao Login.
+    void check_session_on_startup();
+    void update_session_badge(bool has_session, int days);
+    static void on_logout_clicked(GtkButton* btn, gpointer data);
 
     // Widgets placeholder de cada view (substituídos em G2/G4/G7).
     static GtkWidget* make_login_placeholder();

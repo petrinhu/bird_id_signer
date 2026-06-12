@@ -451,4 +451,207 @@ BirdIdGateway::certificate_discovery(
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// start_push — POST /v0/oauth/start (Push/QR; sem OTP digitado)
+// ---------------------------------------------------------------------------
+std::expected<StartPushResponse, ApiError>
+BirdIdGateway::start_push(const StartPushRequest& req) {
+    if (logger_) {
+        // CPF é PII e opcional aqui; mascarado. challenge/short_token NUNCA logam.
+        logger_->info("start_push: iniciando desafio Push/QR" +
+                      (req.cpf_cnpj.empty()
+                           ? std::string{}
+                           : " para CPF " + Redactor::sanitize(req.cpf_cnpj)));
+    }
+
+    // Corpo do request. client_secret só vira std::string aqui (escopo mínimo);
+    // o JSON `body` carrega o segredo e é descartado ao fim — nunca é logado.
+    nlohmann::json j{
+        {"client_id", req.client_id},
+        {"client_secret", std::string(req.client_secret.view())},
+        {"grant_type", "password"},
+        {"scope", req.scope},
+        {"lifetime", req.lifetime},
+    };
+    if (!req.cpf_cnpj.empty()) {
+        j["username"] = req.cpf_cnpj;
+    }
+    if (!req.provider.empty()) {
+        j["provider"] = req.provider;
+    }
+
+    const std::string url = endpoint(base_url_, "/v0/oauth/start");
+    const std::string body = j.dump();
+
+    // Sem header de auth: as credenciais vão no corpo.
+    auto res = http_->post_json(url, body);
+    if (!res) {
+        ApiError err = transport_error(res.error(), "start_push");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        ApiError err = http_status_error(resp, "start_push");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    auto parsed = bids::json::parse_safe(resp.body);
+    if (!parsed) {
+        ApiError err = malformed_body_error(resp.status_code, "start_push",
+                                            parsed.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    const nlohmann::json& obj = *parsed;
+
+    // challenge e short_token são obrigatórios — sem eles não há como pollar.
+    auto challenge = bids::json::get_string(obj, "challenge");
+    if (!challenge) {
+        ApiError err = malformed_body_error(resp.status_code, "start_push",
+                                            challenge.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    auto short_token = bids::json::get_string(obj, "short_token");
+    if (!short_token) {
+        ApiError err = malformed_body_error(resp.status_code, "start_push",
+                                            short_token.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    StartPushResponse out;
+    out.challenge = std::move(*challenge);
+    out.short_token = std::move(*short_token);
+
+    // qr_code é o que se exibe ao usuário; opcional defensivo (pode haver fluxo
+    // só-push sem QR). auth_ttl e notified são opcionais com default sensato.
+    if (auto q = bids::json::get_opt_string(obj, "qr_code"); q && *q) {
+        out.qr_code = std::move(**q);
+    }
+    if (auto ttl = bids::json::get_int(obj, "auth_ttl"); ttl) {
+        out.auth_ttl = *ttl;
+    }
+    if (auto n = bids::json::get_bool(obj, "notified"); n) {
+        out.notified = *n;
+    }
+
+    if (logger_) {
+        // NUNCA logar challenge/short_token (dados de sessão). Só metadado.
+        logger_->info("start_push: desafio criado (ttl=" +
+                      std::to_string(out.auth_ttl) +
+                      "s, notified=" + (out.notified ? "true" : "false") + ")");
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// poll_push_token — GET /v0/oauth/token (polling com short_token como Bearer)
+//
+// Semântica de polling: 2xx = aprovado (devolve access_token). 4xx = ainda
+// pendente — devolvemos ApiError{status, "aguardando aprovação"} que o caller
+// interpreta como "tente de novo" até auth_ttl expirar. 5xx/transporte = erro
+// real (ApiError padrão, sem ocultar a causa raiz).
+// ---------------------------------------------------------------------------
+std::expected<PollPushResponse, ApiError>
+BirdIdGateway::poll_push_token(std::string_view short_token) {
+    if (logger_) {
+        // short_token NUNCA é logado (é credencial de polling — ADR-006).
+        logger_->debug("poll_push_token: consultando aprovação do desafio");
+    }
+
+    const std::string url = endpoint(base_url_, "/v0/oauth/token");
+    const std::string auth = make_bearer_header(short_token);
+    std::array<std::string, 1> headers{auth};
+
+    auto res = http_->get(url, std::span<const std::string>(headers));
+    if (!res) {
+        ApiError err = transport_error(res.error(), "poll_push_token");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        // 4xx = pendente (esperado durante o polling): não é falha — é "ainda
+        // não aprovado". Não logamos como erro para não poluir o log de cada
+        // tick. 5xx = falha real do servidor: erro padrão sanitizado e logado.
+        if (resp.status_code >= 400 && resp.status_code < 500) {
+            return std::unexpected(ApiError{
+                resp.status_code, "poll_push_token: aguardando aprovação", {}});
+        }
+        ApiError err = http_status_error(resp, "poll_push_token");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    auto parsed = bids::json::parse_safe(resp.body);
+    if (!parsed) {
+        ApiError err = malformed_body_error(resp.status_code, "poll_push_token",
+                                            parsed.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    const nlohmann::json& obj = *parsed;
+
+    auto access_token = bids::json::get_string(obj, "access_token");
+    if (!access_token) {
+        ApiError err = malformed_body_error(resp.status_code, "poll_push_token",
+                                            access_token.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    auto expires_in = bids::json::get_int(obj, "expires_in");
+    if (!expires_in) {
+        ApiError err = malformed_body_error(resp.status_code, "poll_push_token",
+                                            expires_in.error(), resp.body);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // scope e username são opcionais no contrato observado.
+    std::string scope;
+    if (auto s = bids::json::get_opt_string(obj, "scope"); s && *s) {
+        scope = std::move(**s);
+    }
+    std::string username;
+    if (auto u = bids::json::get_opt_string(obj, "username"); u && *u) {
+        username = std::move(**u);
+    }
+
+    // Persistência do token de sessão no keyring com expires_at (ADR-006), mesma
+    // lógica do pwd_authorize. Falha de persistência é degradação não-fatal: o
+    // token já está na resposta; apenas não sobrevive a reinício.
+    if (store_ != nullptr) {
+        const long long expires_at =
+            static_cast<long long>(std::time(nullptr)) + *expires_in;
+        nlohmann::json token_record{
+            {"token", *access_token},
+            {"expires_at", expires_at},
+        };
+        auto wrote = store_->write("access_token", token_record.dump());
+        if (!wrote) {
+            if (logger_) {
+                logger_->warn(
+                    "poll_push_token: falha ao persistir token no keyring: " +
+                    Redactor::sanitize(wrote.error().message));
+            }
+        }
+    }
+
+    PollPushResponse out;
+    out.access_token = bids::shared::SecureString(*access_token);
+    out.expires_in = *expires_in;
+    out.scope = std::move(scope);
+    out.username = std::move(username);
+
+    if (logger_) {
+        logger_->info("poll_push_token: aprovado, token salvo no keyring");
+    }
+    return out;
+}
+
 }  // namespace bids::platform

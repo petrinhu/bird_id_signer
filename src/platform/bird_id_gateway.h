@@ -8,6 +8,8 @@
 //   - sign_hash ................ POST /v0/oauth/signature         (hash → raw_signature)
 //   - user_discovery ........... POST /v0/oauth/user-discovery    (CPF → provider/slots)
 //   - certificate_discovery .... GET  /v0/oauth/certificate-discovery (lista certs)
+//   - start_push ............... POST /v0/oauth/start             (Push/QR → qr_code/short_token)
+//   - poll_push_token .......... GET  /v0/oauth/token             (polling → access_token)
 //
 // Responsabilidades (mecanismo, sem regra de negócio — ADR-001):
 //   - Serializar o request em JSON (nlohmann), montar os headers (Bearer quando
@@ -44,10 +46,13 @@ namespace bids::platform {
 using bids::core::ApiError;
 using bids::core::CertificateDiscoveryResponse;
 using bids::core::IBirdIdGateway;
+using bids::core::PollPushResponse;
 using bids::core::PwdAuthorizeRequest;
 using bids::core::PwdAuthorizeResponse;
 using bids::core::SignHashRequest;
 using bids::core::SignHashResponse;
+using bids::core::StartPushRequest;
+using bids::core::StartPushResponse;
 using bids::core::UserDiscoveryResponse;
 
 class BirdIdGateway : public bids::core::IBirdIdGateway {
@@ -83,6 +88,12 @@ public:
 
     [[nodiscard]] std::expected<CertificateDiscoveryResponse, ApiError>
     certificate_discovery(const bids::shared::SecureString& access_token) override;
+
+    [[nodiscard]] std::expected<StartPushResponse, ApiError>
+    start_push(const StartPushRequest& req) override;
+
+    [[nodiscard]] std::expected<PollPushResponse, ApiError>
+    poll_push_token(std::string_view short_token) override;
 
 private:
     std::shared_ptr<bids::core::IHttpClient> http_;

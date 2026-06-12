@@ -21,6 +21,7 @@ add_executable(bird_id_signer
     ui/SettingsDialog.cpp
     ui/SignView.cpp
     ui/ProgressView.cpp
+    ui/QrOverlay.cpp
 )
 
 target_include_directories(bird_id_signer PRIVATE

@@ -125,6 +125,47 @@ struct CertificateDiscoveryResponse {
     std::vector<CertificateInfo> certificates;
 };
 
+// ---- start_push -----------------------------------------------------------
+// Inicia autenticação via Push Notification ou QR Code. Não requer OTP
+// digitado — o usuário aprova no app Bird-ID no celular.
+
+struct StartPushRequest {
+    std::string client_id;
+    SecureString client_secret;    // move-only por herança
+    std::string cpf_cnpj;          // opcional — se fornecido, envia push notification
+    std::string scope{"signature_session"};
+    int lifetime{604800};
+    std::string provider;          // opcional
+
+    StartPushRequest() = default;
+    StartPushRequest(StartPushRequest&&) noexcept = default;
+    StartPushRequest& operator=(StartPushRequest&&) noexcept = default;
+    StartPushRequest(const StartPushRequest&) = delete;
+    StartPushRequest& operator=(const StartPushRequest&) = delete;
+};
+
+struct StartPushResponse {
+    std::string challenge;      // identificador único do desafio
+    std::string short_token;    // token de polling curto
+    std::string qr_code;        // base64 ou URL do QR code para exibir
+    int auth_ttl{120};          // segundos até o QR expirar
+    bool notified{false};       // push enviada ao app do usuário
+};
+
+// poll_push_token: resultado do polling. 200 = autenticado. 4xx = aguardar.
+struct PollPushResponse {
+    SecureString access_token;   // bearer da sessão (move-only)
+    int expires_in{0};
+    std::string scope;
+    std::string username;        // CPF autenticado
+
+    PollPushResponse() = default;
+    PollPushResponse(PollPushResponse&&) noexcept = default;
+    PollPushResponse& operator=(PollPushResponse&&) noexcept = default;
+    PollPushResponse(const PollPushResponse&) = delete;
+    PollPushResponse& operator=(const PollPushResponse&) = delete;
+};
+
 // ---------------------------------------------------------------------------
 
 class IBirdIdGateway {
@@ -148,6 +189,17 @@ public:
     // access_token por const& (a sessão segue de posse do chamador).
     [[nodiscard]] virtual std::expected<CertificateDiscoveryResponse, ApiError>
     certificate_discovery(const SecureString& access_token) = 0;
+
+    // POST /v0/oauth/start. Inicia autenticação Push/QR sem OTP digitado.
+    // Devolve o qr_code (exibir na UI) e o short_token (polling).
+    [[nodiscard]] virtual std::expected<StartPushResponse, ApiError>
+    start_push(const StartPushRequest& request) = 0;
+
+    // GET /v0/oauth/token (polling). Passa o short_token como Bearer.
+    // Retorna access_token quando aprovado; ApiError{202,...} se ainda pendente.
+    // O caller faz polling com intervalo crescente até auth_ttl expirar.
+    [[nodiscard]] virtual std::expected<PollPushResponse, ApiError>
+    poll_push_token(std::string_view short_token) = 0;
 
 protected:
     IBirdIdGateway() = default;

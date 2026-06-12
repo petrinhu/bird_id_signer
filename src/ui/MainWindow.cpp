@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui/MainWindow.h"
 
+#include <ctime>
 #include <memory>
+#include <string>
 
+#include "platform/json_utils.h"
 #include "ui/SettingsDialog.h"
 
 namespace ui {
@@ -62,6 +65,9 @@ MainWindow::MainWindow(GtkApplication* app, bids::core::ISecretStore* store)
 
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(m_window),
                                        toolbar_view);
+
+    // G8 — decide a view inicial pelo estado da sessão persistida no keyring.
+    check_session_on_startup();
 }
 
 void MainWindow::setup_header_bar(GtkWidget* toolbar_view) {
@@ -73,16 +79,23 @@ void MainWindow::setup_header_bar(GtkWidget* toolbar_view) {
     gtk_widget_add_css_class(title, "title");
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), title);
 
-    // Subtítulo dinâmico no fim do header. Em G8 passa a refletir o estado da
-    // sessão (badge "Sessão · Xd" / "Sem sessão"); por ora fica vazio.
-    GtkWidget* dynamic_title = adw_window_title_new("", "");
-    adw_header_bar_pack_end(ADW_HEADER_BAR(header), dynamic_title);
+    // Subtítulo dinâmico no fim do header. Reflete o estado da sessão (badge
+    // "Sessão · Xd" / "Sem sessão"), preenchido por update_session_badge (G8).
+    // Membro: precisa sobreviver ao construtor para ser atualizado em runtime.
+    m_dynamic_title = adw_window_title_new("", "");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), m_dynamic_title);
 
     // Botão "Sobre" — abre AdwAboutDialog (G10).
     GtkWidget* about_btn = gtk_button_new_from_icon_name("help-about-symbolic");
     gtk_widget_set_tooltip_text(about_btn, "Sobre");
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), about_btn);
     g_signal_connect(about_btn, "clicked", G_CALLBACK(on_about_clicked), m_window);
+
+    // Botão "Sair" (G8) — remove o token do keyring e volta ao Login.
+    m_logout_btn = gtk_button_new_from_icon_name("system-log-out-symbolic");
+    gtk_widget_set_tooltip_text(m_logout_btn, "Sair");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), m_logout_btn);
+    g_signal_connect(m_logout_btn, "clicked", G_CALLBACK(on_logout_clicked), this);
 
     // Botão "Configurações" (G3) — abre o SettingsDialog. À esquerda do header.
     GtkWidget* settings_btn =
@@ -134,6 +147,70 @@ void MainWindow::navigate_to(View view) {
     m_current_view = view;
     adw_view_stack_set_visible_child_name(ADW_VIEW_STACK(m_view_stack),
                                           view_name(view));
+}
+
+void MainWindow::check_session_on_startup() {
+    if (!m_store) {
+        update_session_badge(false, 0);
+        return;
+    }
+    auto result = m_store->read("access_token");
+    if (!result) {
+        update_session_badge(false, 0);
+        return;
+    }
+    // Token persistido como JSON {"token":"...", "expires_at": unix_ts} (ADR-006).
+    // O valor do token nunca é lido/logado aqui; só o expires_at importa ao badge.
+    auto json = bids::json::parse_safe(*result);
+    if (!json) {
+        update_session_badge(false, 0);
+        return;
+    }
+    auto expires_at = bids::json::get_int(*json, "expires_at");
+    if (!expires_at) {
+        update_session_badge(false, 0);
+        return;
+    }
+    const long now = static_cast<long>(std::time(nullptr));
+    const long remaining_secs = static_cast<long>(*expires_at) - now;
+    if (remaining_secs <= 0) {
+        // Token expirado: apagamento-na-expiração (ADR-006). O resultado do
+        // remove é descartado deliberadamente — best-effort de limpeza; o badge
+        // já reflete "sem sessão" independentemente do sucesso da remoção.
+        static_cast<void>(m_store->remove("access_token"));  // NOLINT(bugprone-unused-return-value)
+        update_session_badge(false, 0);
+        return;
+    }
+    const int days = static_cast<int>(remaining_secs / 86400);
+    update_session_badge(true, days);
+    // Sessão reutilizável (signature_session, ADR-008): pula o Login.
+    navigate_to(View::Sign);
+}
+
+void MainWindow::update_session_badge(bool has_session, int days) {
+    if (!m_dynamic_title) {
+        return;
+    }
+    if (has_session) {
+        const std::string subtitle = "Sessão · " + std::to_string(days) + "d";
+        adw_window_title_set_subtitle(ADW_WINDOW_TITLE(m_dynamic_title),
+                                      subtitle.c_str());
+    } else {
+        adw_window_title_set_subtitle(ADW_WINDOW_TITLE(m_dynamic_title),
+                                      "Sem sessão");
+    }
+}
+
+// static
+void MainWindow::on_logout_clicked(GtkButton* /*btn*/, gpointer data) {
+    auto* self = static_cast<MainWindow*>(data);
+    if (self->m_store) {
+        // Logout é best-effort: ignora o resultado do remove (idempotente; a UI
+        // volta ao Login de qualquer forma).
+        static_cast<void>(self->m_store->remove("access_token"));  // NOLINT(bugprone-unused-return-value)
+    }
+    self->navigate_to(View::Login);
+    self->update_session_badge(false, 0);
 }
 
 GtkWidget* MainWindow::make_login_placeholder() {

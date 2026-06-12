@@ -26,10 +26,13 @@ namespace bids::platform::test_doubles {
 using bids::core::ApiError;
 using bids::core::CertificateDiscoveryResponse;
 using bids::core::IBirdIdGateway;
+using bids::core::PollPushResponse;
 using bids::core::PwdAuthorizeRequest;
 using bids::core::PwdAuthorizeResponse;
 using bids::core::SignHashRequest;
 using bids::core::SignHashResponse;
+using bids::core::StartPushRequest;
+using bids::core::StartPushResponse;
 using bids::core::UserDiscoveryResponse;
 using bids::shared::SecureString;
 
@@ -45,6 +48,15 @@ class FakeBirdIdGateway : public IBirdIdGateway {
     struct StoredSignResponse {
         std::string certificate_alias;
         std::string raw_signature;  // valor do SecureString armazenado como string
+    };
+
+    // PollPushResponse é move-only (SecureString dentro). Espelho em strings
+    // para permitir re-entrega — mesma estratégia de StoredPwdResponse.
+    struct StoredPollResponse {
+        std::string access_token;
+        int         expires_in{0};
+        std::string scope;
+        std::string username;
     };
 
 public:
@@ -101,6 +113,33 @@ public:
         certificate_discovery_response_.reset();
     }
 
+    // StartPushResponse é copiável (sem SecureString) — armazenado direto.
+    void set_start_push_response(StartPushResponse r) {
+        start_push_response_ = std::move(r);
+        start_push_error_.reset();
+    }
+
+    void set_start_push_error(ApiError e) {
+        start_push_error_ = std::move(e);
+        start_push_response_.reset();
+    }
+
+    // PollPushResponse é move-only — extrai campos para o espelho em strings.
+    void set_poll_push_response(PollPushResponse r) {
+        StoredPollResponse s;
+        s.access_token = std::string(r.access_token.view());
+        s.expires_in   = r.expires_in;
+        s.scope        = std::move(r.scope);
+        s.username     = std::move(r.username);
+        poll_push_response_ = std::move(s);
+        poll_push_error_.reset();
+    }
+
+    void set_poll_push_error(ApiError e) {
+        poll_push_error_ = std::move(e);
+        poll_push_response_.reset();
+    }
+
     // ---- Contadores de chamadas ---------------------------------------------
 
     [[nodiscard]] int pwd_authorize_call_count() const noexcept {
@@ -115,6 +154,12 @@ public:
     [[nodiscard]] int certificate_discovery_call_count() const noexcept {
         return certificate_discovery_calls_;
     }
+    [[nodiscard]] int start_push_call_count() const noexcept {
+        return start_push_calls_;
+    }
+    [[nodiscard]] int poll_push_call_count() const noexcept {
+        return poll_push_calls_;
+    }
 
     // Zera contadores e respostas configuradas.
     void reset() {
@@ -126,10 +171,16 @@ public:
         user_discovery_error_.reset();
         certificate_discovery_response_.reset();
         certificate_discovery_error_.reset();
+        start_push_response_.reset();
+        start_push_error_.reset();
+        poll_push_response_.reset();
+        poll_push_error_.reset();
         pwd_authorize_calls_          = 0;
         sign_hash_calls_              = 0;
         user_discovery_calls_         = 0;
         certificate_discovery_calls_  = 0;
+        start_push_calls_             = 0;
+        poll_push_calls_              = 0;
     }
 
     // ---- IBirdIdGateway -----------------------------------------------------
@@ -196,6 +247,38 @@ public:
             ApiError{0, "FakeBirdIdGateway: certificate_discovery not configured", {}});
     }
 
+    [[nodiscard]] std::expected<StartPushResponse, ApiError>
+    start_push(const StartPushRequest& /*request*/) override {
+        ++start_push_calls_;
+        if (start_push_error_) {
+            return std::unexpected(*start_push_error_);
+        }
+        if (start_push_response_) {
+            return *start_push_response_;
+        }
+        return std::unexpected(
+            ApiError{0, "FakeBirdIdGateway: start_push not configured", {}});
+    }
+
+    [[nodiscard]] std::expected<PollPushResponse, ApiError>
+    poll_push_token(std::string_view /*short_token*/) override {
+        ++poll_push_calls_;
+        if (poll_push_error_) {
+            return std::unexpected(*poll_push_error_);
+        }
+        if (poll_push_response_) {
+            const auto& s = *poll_push_response_;
+            PollPushResponse r;
+            r.access_token = SecureString(s.access_token);
+            r.expires_in   = s.expires_in;
+            r.scope        = s.scope;
+            r.username     = s.username;
+            return r;
+        }
+        return std::unexpected(
+            ApiError{0, "FakeBirdIdGateway: poll_push_token not configured", {}});
+    }
+
 private:
     std::optional<StoredPwdResponse>            pwd_authorize_response_;
     std::optional<ApiError>                     pwd_authorize_error_;
@@ -205,11 +288,17 @@ private:
     std::optional<ApiError>                     user_discovery_error_;
     std::optional<CertificateDiscoveryResponse> certificate_discovery_response_;
     std::optional<ApiError>                     certificate_discovery_error_;
+    std::optional<StartPushResponse>            start_push_response_;
+    std::optional<ApiError>                     start_push_error_;
+    std::optional<StoredPollResponse>           poll_push_response_;
+    std::optional<ApiError>                     poll_push_error_;
 
     int pwd_authorize_calls_         {0};
     int sign_hash_calls_             {0};
     int user_discovery_calls_        {0};
     int certificate_discovery_calls_ {0};
+    int start_push_calls_            {0};
+    int poll_push_calls_             {0};
 };
 
 }  // namespace bids::platform::test_doubles

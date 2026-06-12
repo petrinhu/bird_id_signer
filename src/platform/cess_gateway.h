@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#pragma once
+// A3 — CessGateway (Foundation / ADR-001).
+// Implementação concreta de ICessGateway sobre IHttpClient (CurlHttpClient).
+// Base URL configurável: http://cess.local (prod) ou https://cess.lab.vaultid.com.br (homo).
+//
+// Autenticação: o caller chama set_access_token() após login (A2/pwd_authorize).
+// A CessGateway gera o header Authorization: Bearer <token> internamente.
+// VCSchema e Basic são helpers privados para uso futuro (C1-C6, I1).
+//
+// Em W5: revoke_session() implementado; demais métodos retornam stub 501.
+// C1 (W6) implementa create_transaction(); C2-C6 seguem nas waves seguintes.
+
+#include <expected>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "core/interfaces/i_cess_gateway.h"
+#include "core/interfaces/i_http_client.h"  // IHttpClient, HttpResponse, HttpError
+#include "platform/logger.h"
+#include "shared/secure_string.h"
+
+namespace bids::platform {
+
+class CessGateway : public bids::core::ICessGateway {
+public:
+    explicit CessGateway(
+        std::shared_ptr<bids::core::IHttpClient> http,
+        bids::platform::ILogger* logger,
+        std::string base_url = "http://cess.local"
+    );
+    ~CessGateway() override = default;
+
+    CessGateway(const CessGateway&) = delete;
+    CessGateway& operator=(const CessGateway&) = delete;
+
+    // Auth: define o access_token para chamadas subsequentes (Bearer mode).
+    // Deve ser chamado após login bem-sucedido (A2). Move-friendly.
+    void set_access_token(bids::shared::SecureString token);
+    void clear_access_token();  // logout — zera o token em memória
+
+    // ---- ICessGateway -------------------------------------------------------
+
+    // W5: revoke_session implementado.
+    [[nodiscard]] std::expected<void, bids::core::CessError>
+    revoke_session(const bids::shared::SecureString& access_token) override;
+
+    // W6: C1 implementa este método.
+    [[nodiscard]] std::expected<bids::core::CreateTransactionResponse, bids::core::CessError>
+    create_transaction(const bids::core::CreateTransactionRequest& request) override;
+
+    // W7: C2 implementa este método.
+    [[nodiscard]] std::expected<bids::core::UploadResult, bids::core::CessError>
+    upload_document(std::string_view tcn,
+                    std::string_view file_path,
+                    std::string_view sig_id = "default") override;
+
+    // W8: C3 implementa este método.
+    [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
+    get_transaction(std::string_view tcn) override;
+
+    // W9: C4 implementa este método.
+    [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
+    join_signature(std::string_view tcn,
+                   const bids::core::JoinSignatureRequest& request) override;
+
+    // W10: C5/C6 implementa este método.
+    [[nodiscard]] std::expected<void, bids::core::CessError>
+    download_document(std::string_view tcn,
+                      int doc_id,
+                      std::string_view dest_path) override;
+
+private:
+    std::shared_ptr<bids::core::IHttpClient> http_;
+    bids::platform::ILogger* logger_;
+    std::string base_url_;
+    bids::shared::SecureString access_token_;  // Bearer token da sessão atual
+
+    // Auth header builders (privados — usados pelos métodos de instância).
+    // bearer_header(): "Authorization: Bearer <token>"
+    [[nodiscard]] std::string bearer_header() const;
+
+    // vcschema_header(): "Authorization: VCSchema <base64(username|token)>"
+    // Formato VCSchema: base64url de "<username>|<access_token>"
+    [[nodiscard]] static std::string vcschema_header(
+        std::string_view username, const bids::shared::SecureString& token);
+
+    // basic_header(): "Authorization: Basic <base64(username:otp)>"
+    [[nodiscard]] static std::string basic_header(
+        std::string_view username, std::string_view otp);
+
+    // Converte HttpError em CessError{0, sanitized_msg}
+    [[nodiscard]] static bids::core::CessError transport_error(
+        const bids::core::HttpError& err, std::string_view context);
+
+    // Converte HttpResponse com status>=400 em CessError{status, sanitized_body}
+    [[nodiscard]] static bids::core::CessError http_status_error(
+        const bids::core::HttpResponse& resp, std::string_view context);
+
+    // Stub para métodos ainda não implementados (C1-C6)
+    [[nodiscard]] static bids::core::CessError not_implemented(std::string_view method);
+};
+
+}  // namespace bids::platform

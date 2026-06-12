@@ -12,6 +12,7 @@
 
 #include <memory>
 
+#include "platform/keyring_store.h"
 #include "shared/secure_string.h"
 #include "ui/MainWindow.h"
 
@@ -35,13 +36,19 @@ int main(int argc, char* argv[]) {
     app->signal_activate().connect([app]() {
         GtkApplication* c_app = app->gobj();
 
+        // KeyringStore concretiza ISecretStore (libsecret) sob o mesmo schema do
+        // kAppId. Injetado na MainWindow para o badge de sessão (G8) e o
+        // SettingsDialog (G3). Static: vive enquanto a janela o referencia.
+        static std::unique_ptr<bids::platform::KeyringStore> store;
+        store = std::make_unique<bids::platform::KeyringStore>();
+
         // ui::MainWindow detém o GtkWidget* da janela e um Glib::Dispatcher; não
         // pode ser destruído enquanto a janela estiver aberta. Um static local
         // dá-lhe lifetime de processo (destruído após app->run() retornar),
         // cobrindo toda a vida da janela. O reset torna uma eventual re-ativação
         // segura (substitui a instância anterior em vez de vazar uma nova).
         static std::unique_ptr<ui::MainWindow> window;
-        window = std::make_unique<ui::MainWindow>(c_app);
+        window = std::make_unique<ui::MainWindow>(c_app, store.get());
         window->present();
     });
 
