@@ -184,8 +184,9 @@ curl-trace*
 
 # ---> Despejos de memoria / core dumps (podem reter segredos em RAM:
 # OTP, access_token, chave privada carregada)
-core
-core.*
+# Ancoramos /core e /core.* na raiz do repo para nao capturar src/core/ (camada Back).
+/core
+/core.*
 *.core
 *.dmp
 vgcore.*
