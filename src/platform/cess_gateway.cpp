@@ -68,6 +68,33 @@ using bids::core::HttpResponse;
     return out;
 }
 
+// DocumentType -> campo "type" do CESS. Sum type do domínio mapeado aqui na
+// borda; o resto do código nunca lida com a string mágica (ver i_cess_gateway.h).
+[[nodiscard]] std::string_view
+document_type_string(bids::core::DocumentType type) noexcept {
+    using bids::core::DocumentType;
+    switch (type) {
+        case DocumentType::PdfSignature:  return "PDFSignature";
+        case DocumentType::CmsAttached:   return "CMS-attached";
+        case DocumentType::CmsDetached:   return "CMS-detached";
+        case DocumentType::CAdESAttached: return "CAdES-attached";
+        case DocumentType::CAdESDetached: return "CAdES-detached";
+        case DocumentType::PAdES:         return "PAdES";
+        case DocumentType::XAdES:         return "XAdES";
+    }
+    // Inalcançável: enum fechado e switch exaustivo (sem default, p/ o compilador
+    // alertar se um membro novo for adicionado). Fallback defensivo mesmo assim.
+    return "PDFSignature";
+}
+
+// signature_settings só é honrado pelo CESS em assinatura visível de PDF
+// (PDFSignature/PAdES). Para os demais tipos o campo é omitido inteiramente.
+[[nodiscard]] bool supports_visible_signature(
+    bids::core::DocumentType type) noexcept {
+    using bids::core::DocumentType;
+    return type == DocumentType::PdfSignature || type == DocumentType::PAdES;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -211,17 +238,125 @@ CessGateway::revoke_session(const bids::shared::SecureString& access_token) {
 }
 
 // ---------------------------------------------------------------------------
-// Stubs — implementados em C1-C6 (waves seguintes). Cada um falha cedo com 501.
+// create_transaction — POST /signature-service  (C1)
 // ---------------------------------------------------------------------------
-
 std::expected<bids::core::CreateTransactionResponse, CessError>
 CessGateway::create_transaction(
-    const bids::core::CreateTransactionRequest& /*request*/) {
+    const bids::core::CreateTransactionRequest& request) {
     if (logger_) {
-        logger_->warn("create_transaction: não implementado em W5 — vem em C1-C6");
+        // type é metadado de contrato (não-segredo); alias real fica fora do log.
+        logger_->info(Redactor::sanitize(
+            "create_transaction: criando transação no CESS (type=" +
+            std::string(document_type_string(request.type)) + ")"));
     }
-    return std::unexpected(not_implemented("create_transaction"));
+
+    // Corpo fixo da transação. documents_source=UPLOAD_REFERENCE: o documento
+    // chega depois via file-transfer (C2). mode=async: o CESS prepara o hash de
+    // forma assíncrona; get_transaction (C3) faz o polling do prepared_hash.
+    nlohmann::json body{
+        {"certificate_alias", request.certificate_alias},
+        {"type", document_type_string(request.type)},
+        {"hash_algorithm", request.hash_algorithm},
+        {"mode", "async"},
+        {"documents_source", "UPLOAD_REFERENCE"},
+        {"policy", request.policy},
+        {"auto_fix_document", true},
+    };
+
+    // signature_settings só vai no payload em PDF visível (PDFSignature/PAdES) E
+    // quando o caller forneceu opções. Demais tipos: campo omitido (nem null).
+    if (request.signature_settings && supports_visible_signature(request.type)) {
+        const bids::core::SignatureSettings& s = *request.signature_settings;
+        nlohmann::json setting{
+            {"id", s.id},
+            {"contact", s.contact},
+            {"location", s.location},
+            {"reason", s.reason},
+            {"visible_signature", s.visible},
+            {"visible_sign_page", s.sign_page},
+            {"visible_sign_x", s.sign_x},
+            {"visible_sign_y", s.sign_y},
+            {"visible_sign_width", s.sign_width},
+            {"visible_sign_height", s.sign_height},
+        };
+        // Rubrica é opcional: só emite o campo quando há data URI (evita string
+        // vazia que o CESS poderia interpretar como imagem inválida).
+        if (!s.image_data_uri.empty()) {
+            setting["visible_sign_img"] = s.image_data_uri;
+        }
+        body["signature_settings"] = nlohmann::json::array({std::move(setting)});
+    }
+
+    const std::string url = endpoint(base_url_, "/signature-service");
+    const std::string payload = body.dump();
+
+    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Accept
+    // explícito; Content-Type é injetado pelo post_json.
+    std::array<std::string, 2> headers{bearer_header(),
+                                       "Accept: application/json"};
+
+    auto res = http_->post_json(url, payload,
+                                std::span<const std::string>(headers));
+    if (!res) {
+        CessError err = transport_error(res.error(), "create_transaction");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        CessError err = http_status_error(resp, "create_transaction");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    auto parsed = bids::json::parse_safe(resp.body);
+    if (!parsed) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("create_transaction: resposta JSON "
+                                         "inválida: " + parsed.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // tcn e certificate_alias são obrigatórios: sem o tcn não há como seguir o
+    // pipeline (upload/get/join). Ausência => contrato quebrado, falha cedo.
+    auto tcn = bids::json::get_string(*parsed, "tcn");
+    if (!tcn) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("create_transaction: " + tcn.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    auto cert_alias = bids::json::get_string(*parsed, "certificate_alias");
+    if (!cert_alias) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("create_transaction: " +
+                                         cert_alias.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    if (logger_) {
+        // tcn é UUID (não-segredo, identifica a transação no log p/ correlação);
+        // certificate_alias carrega CPF/CN — fica fora do log (ADR-006).
+        logger_->info(Redactor::sanitize(
+            "create_transaction: transação criada (tcn=" + *tcn + ")"));
+    }
+
+    return bids::core::CreateTransactionResponse{
+        .tcn = std::move(*tcn),
+        .certificate_alias = std::move(*cert_alias),
+    };
 }
+
+// ---------------------------------------------------------------------------
+// Stubs — implementados em C2-C6 (waves seguintes). Cada um falha cedo com 501.
+// ---------------------------------------------------------------------------
 
 std::expected<bids::core::UploadResult, CessError>
 CessGateway::upload_document(std::string_view /*tcn*/,
