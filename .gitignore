@@ -113,7 +113,12 @@ secring.*
 *.kdb
 
 # ---> Tokens, OTP e credenciais de API (Bird-ID / CESS / VaultID)
-# access_token, client_secret, OTP, Authorization VCSchema, raw_signature
+# access_token, client_secret, OTP, Authorization VCSchema, raw_signature.
+# Estes globs amplos miram ARQUIVOS DE DADOS/SEGREDO REAL (dumps, exports,
+# arquivos de credencial viva). CODIGO-FONTE C++ que tenha esses termos no nome
+# (i_secret_store.h, secret_store.cpp, app_credentials.h) e revisavel e fica
+# coberto pelo gitleaks (camada 2, que varre o CONTEUDO) — por isso e resgatado
+# pelas EXCECOES ao fim desta secao. Idem fixtures de teste versionadas.
 *.token
 *token*
 *.access_token
@@ -122,16 +127,24 @@ secring.*
 *secret*
 *credential*
 *password*
-# Exceção: headers de interface C++ com "secret"/"credential"/"password" no nome
-# são fontes públicos (ISomethingStore pattern), não credenciais.
-!*.h
-!*.hpp
 *passwd*
 *.otp
 client_secret*
 apikey*
 api_key*
 *.apikey
+# Excecoes — DEVEM vir ao FIM da secao: no .gitignore uma regra posterior
+# re-ignora a anterior, entao excecoes no meio (como o antigo "!*.h" solto entre
+# globs) eram furadas por "client_secret*"/"*passwd*" logo abaixo. Codigo-fonte
+# C++ e fixtures de teste sao versionados de proposito; o gitleaks cobre o
+# CONTEUDO deles. Arquivos de DADOS (.token, .env, *.json de dump, credenciais
+# vivas) seguem ignorados — nenhuma excecao de extensao de dado aqui.
+!*.h
+!*.hpp
+!*.cpp
+!*.cc
+!*.cxx
+!tests/fixtures/**
 
 # ---> Config / estado local da app
 # Config sensivel deve morar em XDG (~/.config, ~/.local/state), NUNCA no repo.
