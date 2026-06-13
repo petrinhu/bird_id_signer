@@ -509,16 +509,232 @@ CessGateway::upload_document(std::string_view tcn,
 }
 
 // ---------------------------------------------------------------------------
-// Stubs — implementados em C3-C6 (waves seguintes). Cada um falha cedo com 501.
+// get_transaction — GET /signature-service/<tcn>  (C3)
 // ---------------------------------------------------------------------------
-
+//
+// Lê UMA vez o estado da transação e extrai o prepared_hash de cada documento
+// (o hex que vai ao Bird-ID em C4). Leitura única: SEM polling/retry aqui — em
+// async um documento pode vir PENDING sem prepared_hash; o polling até o hash
+// ficar pronto é do orquestrador (I1, wave futura). Apenas reflete o estado lido.
+//
+// Tolera TODA a família 2xx (o CESS responde 201 neste GET — anomalia de
+// contrato) e LOGA o status HTTP exato p/ confirmar o comportamento em
+// homologação. Há DOIS "status": o HTTP (tolera 2xx, não vai no struct) e o campo
+// "status" DENTRO do corpo (vai p/ TransactionStatus.status).
 std::expected<bids::core::TransactionStatus, CessError>
-CessGateway::get_transaction(std::string_view /*tcn*/) {
+CessGateway::get_transaction(std::string_view tcn) {
     if (logger_) {
-        logger_->warn("get_transaction: não implementado em W5 — vem em C1-C6");
+        // tcn é UUID (não-segredo): identifica a transação no log p/ correlação.
+        logger_->info(Redactor::sanitize(
+            "get_transaction: consultando transação no CESS (tcn=" +
+            std::string(tcn) + ")"));
     }
-    return std::unexpected(not_implemented("get_transaction"));
+
+    // URL: /signature-service/<tcn>. GET idempotente (leitura).
+    const std::string url =
+        endpoint(base_url_, "/signature-service/" + std::string(tcn));
+
+    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Accept
+    // explícito (o CESS responde JSON).
+    std::array<std::string, 2> headers{bearer_header(),
+                                       "Accept: application/json"};
+
+    auto res = http_->get(url, std::span<const std::string>(headers));
+    if (!res) {
+        CessError err = transport_error(res.error(), "get_transaction");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+
+    // Loga o status HTTP EXATO recebido (sanitizado). O CESS responde 201 aqui
+    // (anomalia documentada); registrar o número cru ajuda a confirmá-la em
+    // homologação. O status HTTP não entra no struct (a porta de domínio devolve
+    // o estado parseado) — só o campo "status" do corpo vai p/ TransactionStatus.
+    if (logger_) {
+        logger_->info(Redactor::sanitize(
+            "get_transaction: CESS respondeu HTTP " +
+            std::to_string(resp.status_code) + " (tcn=" + std::string(tcn) +
+            ")"));
+    }
+
+    if (!is_success(resp.status_code)) {
+        CessError err = http_status_error(resp, "get_transaction");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // --- Parse defensivo da resposta 2xx -------------------------------------
+    auto parsed = bids::json::parse_safe(resp.body);
+    if (!parsed) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("get_transaction: resposta JSON "
+                                         "inválida: " + parsed.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // tcn é obrigatório: identifica a transação que o pipeline está seguindo.
+    // Ausência/tipo errado => contrato quebrado, falha cedo (fail-secure).
+    auto tcn_field = bids::json::get_string(*parsed, "tcn");
+    if (!tcn_field) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("get_transaction: " + tcn_field.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // documents[] é o coração da resposta: carrega o prepared_hash de C3.
+    // Obrigatório; ausência/tipo errado (não-array) => falha cedo (fail-secure).
+    auto documents = bids::json::get_array(*parsed, "documents");
+    if (!documents) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("get_transaction: " +
+                                         documents.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // status (numérico do CESS) e eot são opcionais-tolerantes: o CESS os retorna
+    // sempre, mas a ausência não invalida a leitura do pipeline (o struct tem
+    // defaults). Presentes com TIPO ERRADO => contrato quebrado (get_int/get_bool
+    // falham). Lidos só quando presentes.
+    bids::core::TransactionStatus out;
+    out.tcn = std::move(*tcn_field);
+
+    if (parsed->contains("status")) {
+        auto status = bids::json::get_int(*parsed, "status");
+        if (!status) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: " +
+                                             status.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+        out.status = *status;
+    }
+
+    if (parsed->contains("eot")) {
+        auto eot = bids::json::get_bool(*parsed, "eot");
+        if (!eot) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: " + eot.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+        out.eot = *eot;
+    }
+
+    // --- documents[] ---------------------------------------------------------
+    // Cada elemento deve ser objeto. id e status (string) são obrigatórios por
+    // documento (o orquestrador correlaciona/baixa por id e decide o polling pelo
+    // status). original_file_name/prepared_hash/prepared_checksum/result são
+    // opcionais: um documento PENDING legitimamente não tem prepared_hash ainda
+    // (vira "", NÃO erro). Presentes com tipo errado => contrato quebrado.
+    out.documents.reserve(documents->size());
+    for (const auto& item : *documents) {
+        if (!item.is_object()) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: elemento de "
+                                             "'documents' não é um objeto"),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto id = bids::json::get_int(item, "id");
+        if (!id) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             id.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto status = bids::json::get_string(item, "status");
+        if (!status) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             status.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto original = bids::json::get_opt_string(item, "original_file_name");
+        if (!original) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             original.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto prepared_hash = bids::json::get_opt_string(item, "prepared_hash");
+        if (!prepared_hash) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             prepared_hash.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto prepared_checksum =
+            bids::json::get_opt_string(item, "prepared_checksum");
+        if (!prepared_checksum) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             prepared_checksum.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        auto result = bids::json::get_opt_string(item, "result");
+        if (!result) {
+            CessError err{resp.status_code,
+                          Redactor::sanitize("get_transaction: documento: " +
+                                             result.error()),
+                          Redactor::sanitize(resp.body)};
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+
+        out.documents.push_back(bids::core::CessDocument{
+            .id = *id,
+            .original_file_name = original->value_or(std::string{}),
+            .status = std::move(*status),
+            .prepared_hash = prepared_hash->value_or(std::string{}),
+            .prepared_checksum = prepared_checksum->value_or(std::string{}),
+            .result = result->value_or(std::string{}),
+        });
+    }
+
+    if (logger_) {
+        // Metadados de contrato (não-segredo): tcn, qtd de documentos e o status
+        // do corpo. prepared_hash/file_name NÃO entram no log (correlação por tcn
+        // basta; nome de arquivo pode revelar PII de doc médico — ADR-006).
+        logger_->info(Redactor::sanitize(
+            "get_transaction: estado lido (tcn=" + out.tcn + ", status=" +
+            std::to_string(out.status) + ", documentos=" +
+            std::to_string(out.documents.size()) + ")"));
+    }
+
+    return out;
 }
+
+// ---------------------------------------------------------------------------
+// Stubs — implementados em C4-C6 (waves seguintes). Cada um falha cedo com 501.
+// ---------------------------------------------------------------------------
 
 std::expected<bids::core::TransactionStatus, CessError>
 CessGateway::join_signature(std::string_view /*tcn*/,

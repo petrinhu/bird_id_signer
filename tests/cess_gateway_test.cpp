@@ -40,6 +40,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -47,6 +49,7 @@
 #include <gtest/gtest.h>
 
 #include "core/interfaces/i_cess_gateway.h"
+#include "platform/logger.h"
 #include "platform/test_doubles/fake_http_client.h"
 #include "shared/secure_string.h"
 
@@ -60,11 +63,37 @@ using bids::core::HttpResponse;
 using bids::core::JoinSignatureRequest;
 using bids::core::SignatureSettings;
 using bids::platform::CessGateway;
+using bids::platform::ILogger;
+using bids::platform::LogLevel;
 using bids::platform::test_doubles::FakeHttpClient;
 using bids::shared::SecureString;
 using ::testing::HasSubstr;
 
 constexpr char kBaseUrl[] = "http://cess.local";
+
+// Logger de captura (test double de ILogger). Acumula as mensagens JÁ
+// sanitizadas (o gateway chama Redactor::sanitize antes de passar ao logger) p/
+// asserir que metadados de contrato — como o status HTTP exato (C3) — aparecem
+// no log. Não persiste nada; só guarda em memória.
+class CapturingLogger : public ILogger {
+public:
+    void log(LogLevel /*level*/, std::string_view msg) override {
+        messages_.emplace_back(msg);
+    }
+
+    // true se ALGUMA mensagem logada contém `needle` como substring.
+    [[nodiscard]] bool contains(std::string_view needle) const {
+        for (const auto& m : messages_) {
+            if (m.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::vector<std::string> messages_;
+};
 
 // tcn de exemplo (UUID — não-segredo), igual ao da fixture transaction_response.
 constexpr char kTcn[] = "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74";
@@ -847,27 +876,470 @@ TEST(CessRevokeSession, HttpErrorDeTransporteViraCessErrorStatusZero) {
 }
 
 // ===========================================================================
-// LIMITES: stubs 501 (C2-C6) — contrato ATUAL desta wave
+// get_transaction — GET /signature-service/<tcn>  (C3)
 // ===========================================================================
 //
-// Estes métodos ainda não falam com o CESS: retornam CessError{501} ANTES de
-// qualquer HTTP. Travamos o contrato atual (falha cedo, sem chamada de rede)
-// para que, quando forem implementados (C2-C6), a mudança seja detectada e os
-// testes de parse (prepared_hash etc.) sejam adicionados. (ACHADO-Q2-CESS-1)
+// Lê UMA vez o estado da transação e extrai o prepared_hash de cada documento
+// (o hex que vai ao Bird-ID em C4). É leitura única: NÃO faz polling/retry — em
+// async um documento pode vir PENDING sem prepared_hash; o polling até o hash
+// ficar pronto é do orquestrador (I1, wave futura). Aqui só reflete fielmente o
+// que foi lido. Tolera TODA a família 2xx (o CESS responde 201 nesse GET —
+// anomalia de contrato) e loga o status HTTP exato (via Redactor/logger) para
+// confirmar o comportamento em homologação. Há DOIS "status": o HTTP (2xx) e o
+// campo "status" DENTRO do corpo (vai p/ TransactionStatus.status). Não confundir.
 
-TEST(CessStubsNaoImplementados, GetTransactionRetorna501SemChamarHttp) {
+// Corpo de sucesso "rico": múltiplos documentos, um com prepared_hash pronto e
+// outro PENDING (sem hash). Espelha o contrato do CESS (ver CLAUDE.md §3).
+constexpr char kGetBodyDoisDocs[] = R"({
+  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
+  "certificate_alias": "CERTIFICADO TESTE:12345678900",
+  "type": "PDFSignature",
+  "hash_algorithm": "SHA256",
+  "status": 200,
+  "eot": true,
+  "documents": [
+    {
+      "id": 0,
+      "original_file_name": "contrato.pdf",
+      "status": "SIGNED",
+      "lifetime": 86372,
+      "result": "http://cess.local/file-transfer/3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74/0",
+      "checksum": "2bb5292b25e540903b088b1343b43de47952ba69",
+      "prepared_hash": "aabbccdd11223344556677889900aabb",
+      "prepared_result": "http://cess.local/prepared/0",
+      "prepared_checksum": "sha256:doc0"
+    },
+    {
+      "id": 1,
+      "original_file_name": "anexo.pdf",
+      "status": "PENDING"
+    }
+  ]
+})";
+
+TEST(CessGetTransaction, MontaGetParaSignatureServiceComTcnNaUrl) {
+    // URL = /signature-service/<tcn>; método GET (idempotente — leitura).
     // arrange
     Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "GET");
+    EXPECT_EQ(call.url,
+              "http://cess.local/signature-service/" + std::string(kTcn));
+}
+
+TEST(CessGetTransaction, ParseiaTcnStatusDoCorpoEEotDaResposta) {
+    // O campo "status" do CORPO (200) vira TransactionStatus.status — distinto do
+    // status HTTP (201). eot e tcn idem.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->tcn, kTcn);
+    EXPECT_EQ(res->status, 200);  // do CORPO, não o HTTP 201
+    EXPECT_TRUE(res->eot);
+}
+
+TEST(CessGetTransaction, ExtraiPreparedHashDoDocumentoPronto) {
+    // O prepared_hash é o objetivo de C3: o hex que vai ao Bird-ID (C4).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->documents.size(), 2u);
+    const auto& doc0 = res->documents.front();
+    EXPECT_EQ(doc0.id, 0);
+    EXPECT_EQ(doc0.original_file_name, "contrato.pdf");
+    EXPECT_EQ(doc0.status, "SIGNED");
+    EXPECT_EQ(doc0.prepared_hash, "aabbccdd11223344556677889900aabb");
+    EXPECT_EQ(doc0.prepared_checksum, "sha256:doc0");
+    EXPECT_EQ(doc0.result,
+              "http://cess.local/file-transfer/"
+              "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74/0");
+}
+
+TEST(CessGetTransaction, MultiplosDocumentosSaoTodosParseados) {
+    // O array documents[] pode ter N itens; todos devem aparecer no resultado,
+    // na ordem.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->documents.size(), 2u);
+    EXPECT_EQ(res->documents[0].id, 0);
+    EXPECT_EQ(res->documents[1].id, 1);
+    EXPECT_EQ(res->documents[1].original_file_name, "anexo.pdf");
+}
+
+TEST(CessGetTransaction, DocumentoPendingSemPreparedHashTemCampoVazioNaoErro) {
+    // async: um documento PENDING legitimamente NÃO tem prepared_hash ainda. Isso
+    // é estado válido (o orquestrador fará polling depois), NÃO erro: o campo
+    // vira string vazia. O mesmo p/ prepared_checksum/result/original ausentes.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->documents.size(), 2u);
+    const auto& doc1 = res->documents.back();
+    EXPECT_EQ(doc1.id, 1);
+    EXPECT_EQ(doc1.status, "PENDING");
+    EXPECT_TRUE(doc1.prepared_hash.empty())
+        << "PENDING sem prepared_hash é estado válido, não erro";
+    EXPECT_TRUE(doc1.prepared_checksum.empty());
+    EXPECT_TRUE(doc1.result.empty());
+}
+
+TEST(CessGetTransaction, ToleraStatus200ComoSucesso) {
+    // Tolerância 2xx: além do 201 do CESS, um 200 também é sucesso (a porta não
+    // compara status == 201). (nota de contrato do header)
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
+    EXPECT_EQ(res->documents.front().prepared_hash,
+              "aabbccdd11223344556677889900aabb");
+}
+
+TEST(CessGetTransaction, ToleraStatus201ComoSucesso) {
+    // O caso REAL documentado do CESS: este GET responde 201. Deve ser sucesso.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "201 é o status real do CESS neste GET";
+    EXPECT_EQ(res->status, 200);
+}
+
+TEST(CessGetTransaction, LogaOStatusHttpExatoRecebido) {
+    // Contrato C3: logar o status HTTP EXATO ajuda a confirmar a anomalia (201)
+    // em homologação. Usamos um logger de captura para asserir que o número cru
+    // aparece no log (sanitizado). Aqui um 201 deve aparecer textual no log.
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+
+    // act
+    auto res = gw.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(log.contains("201"))
+        << "o status HTTP exato (201) deve ser logado p/ confirmar a anomalia";
+}
+
+TEST(CessGetTransaction, Status404ViraCessErrorComStatusPreservado) {
+    // tcn inexistente → 4xx. Erro de aplicação com o status preservado p/
+    // diagnóstico.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{404, R"({"error":"not found"})"});
 
     // act
     auto res = h.gateway.get_transaction(kTcn);
 
     // assert
     ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status_code, 501);
-    EXPECT_TRUE(h.http->calls().empty())
-        << "stub não deve emitir requisição HTTP";
+    EXPECT_EQ(res.error().status_code, 404);
 }
+
+TEST(CessGetTransaction, Status500ViraCessErrorComStatusPreservado) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+}
+
+TEST(CessGetTransaction, HttpErrorDeTransporteViraCessErrorStatusZero) {
+    // Rede indisponível durante a leitura → CessError pré-HTTP (status 0).
+    // arrange
+    Harness h;
+    h.http->push_error(
+        HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(res.error().message.empty());
+}
+
+TEST(CessGetTransaction, TimeoutDeTransporteViraCessErrorStatusZero) {
+    // ADR-004: timeout de read chega como HttpError{Timeout} e vira CessError
+    // pré-HTTP (status 0).
+    // arrange
+    Harness h;
+    h.http->push_error(HttpError{HttpErrorKind::Timeout, "estourou", 28});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+}
+
+TEST(CessGetTransaction, Sucesso2xxComJsonMalformadoViraCessError) {
+    // Parse defensivo (fail-secure): 2xx com corpo que não é JSON → erro cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, "<<< nao json >>>"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST(CessGetTransaction, Sucesso2xxSemTcnObrigatorioViraCessError) {
+    // tcn é obrigatório (identifica a transação que o pipeline está seguindo).
+    // 2xx com JSON válido mas sem tcn é contrato quebrado → falha cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(
+        HttpResponse{201, R"({"status":200,"eot":true,"documents":[]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("tcn"));
+}
+
+TEST(CessGetTransaction, Sucesso2xxSemDocumentsObrigatorioViraCessError) {
+    // documents[] é o coração da resposta (carrega o prepared_hash). 2xx sem o
+    // array é contrato quebrado → falha cedo (fail-secure).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("documents"));
+}
+
+TEST(CessGetTransaction, DocumentsComTipoErradoViraCessError) {
+    // documents presente mas NÃO-array (ex.: objeto) — contrato quebrado, não
+    // silenciamos. (fail-secure)
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":{"id":0}})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("documents"));
+}
+
+TEST(CessGetTransaction, DocumentsVazioEhSucessoComListaVazia) {
+    // Um array documents[] vazio é tecnicamente válido (transação sem documentos
+    // ainda) — sucesso com lista vazia, NÃO erro. O orquestrador decide o que
+    // fazer com isso.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("eot":false,"documents":[]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->documents.empty());
+    EXPECT_FALSE(res->eot);
+}
+
+TEST(CessGetTransaction, DocumentoSemIdObrigatorioViraCessError) {
+    // id é obrigatório por documento (o orquestrador correlaciona/baixa por id em
+    // C4/C6). Um documento sem id é contrato quebrado → falha cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":[{"status":"PENDING"}]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("id"));
+}
+
+TEST(CessGetTransaction, DocumentoSemStatusObrigatorioViraCessError) {
+    // status por documento (SIGNED/PENDING) é obrigatório: é como o orquestrador
+    // decide se o prepared_hash já está pronto. Ausência → falha cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":[{"id":0}]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("status"));
+}
+
+TEST(CessGetTransaction, DocumentoNaoObjetoNoArrayViraCessError) {
+    // Um elemento do array que não é objeto (ex.: número solto) é contrato
+    // quebrado → falha cedo (fail-secure).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":[123]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST(CessGetTransaction, PreparedHashComTipoErradoViraCessError) {
+    // prepared_hash é opcional (PENDING não tem), MAS se presente com tipo errado
+    // (ex.: número) é sinal de contrato quebrado → erro (get_opt_string falha).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":[{"id":0,"status":"SIGNED","prepared_hash":123}]})"});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+// Cópia INLINE fiel de tests/fixtures/get_transaction_prepared.json. O projeto
+// não wira um path de fixtures no build (ACHADO-Q3-3 — ver json_serialization
+// _test.cpp); inline mantém o teste hermético e alinhado a esse padrão. Documento
+// PENDING que JÁ tem prepared_hash preenchido (o CESS pode preparar o hash antes
+// de marcar "SIGNED") — exatamente o caso que o orquestrador (I1) usa p/ saber
+// que o hash está pronto mesmo antes do status final.
+constexpr char kGetBodyFixture[] = R"({
+  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
+  "status": 200,
+  "eot": true,
+  "documents": [{
+    "id": 0,
+    "original_file_name": "test.pdf",
+    "status": "PENDING",
+    "prepared_hash": "aabbccdd11223344556677889900aabb",
+    "prepared_checksum": "sha256:fixture",
+    "result": "",
+    "lifetime": 86400
+  }]
+})";
+
+TEST(CessGetTransaction, ParseiaCorpoEspelhandoAFixtureDePreparedHash) {
+    // Sanidade com o conteúdo da fixture get_transaction_prepared.json: documento
+    // PENDING que JÁ tem prepared_hash preenchido. Garante que extraímos o hash
+    // mesmo quando o status do documento ainda não é "SIGNED".
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyFixture});
+
+    // act
+    auto res = h.gateway.get_transaction(kTcn);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->tcn, kTcn);
+    EXPECT_EQ(res->status, 200);
+    ASSERT_EQ(res->documents.size(), 1u);
+    const auto& doc = res->documents.front();
+    EXPECT_EQ(doc.id, 0);
+    EXPECT_EQ(doc.original_file_name, "test.pdf");
+    EXPECT_EQ(doc.status, "PENDING");
+    EXPECT_EQ(doc.prepared_hash, "aabbccdd11223344556677889900aabb");
+    EXPECT_EQ(doc.prepared_checksum, "sha256:fixture");
+    EXPECT_TRUE(doc.result.empty());
+}
+
+// ===========================================================================
+// LIMITES: stubs 501 (C4-C6) — contrato ATUAL desta wave
+// ===========================================================================
+//
+// Estes métodos ainda não falam com o CESS: retornam CessError{501} ANTES de
+// qualquer HTTP. Travamos o contrato atual (falha cedo, sem chamada de rede)
+// para que, quando forem implementados (C4-C6), a mudança seja detectada e os
+// testes de parse correspondentes sejam adicionados. (ACHADO-Q2-CESS-1)
 
 TEST(CessStubsNaoImplementados, JoinSignatureRetorna501SemChamarHttp) {
     // arrange
