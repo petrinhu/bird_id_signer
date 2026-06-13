@@ -27,7 +27,6 @@
 // "shared/secure_string.h" sem criar dependência de Foundation — ADR-001 limpo.
 // ---------------------------------------------------------------------------
 
-#include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
@@ -85,7 +84,14 @@ struct CreateTransactionRequest {
     std::string certificate_alias;
     DocumentType type{DocumentType::PdfSignature};
     std::string hash_algorithm{"SHA256"};
-    std::string policy{"AD_RB"};  // default (ver S7 p/ política definitiva)
+    // Política de assinatura padrão = PAdES AD-RB (Referência Básica) — a mesma
+    // do fluxo médico real do usuário (verificado em doc SOLUTI/Lacuna, OID
+    // 2.16.76.1.7.1.11.1). NÃO exposta na UI (sem jargão cripto, ADR-013).
+    // Nota: a data/hora é registrada pelo Bird-ID DENTRO do conteúdo assinado
+    // (protegida contra adulteração), mas NÃO é carimbo de tempo de ACT
+    // independente; AD-RT/RA (com ACT, custo por carimbo) só se exigir prova de
+    // tempo por terceiro p/ guarda de longuíssimo prazo. Hash permanece SHA256.
+    std::string policy{"AD_RB"};
     std::optional<SignatureSettings> signature_settings{};  // só faz sentido p/ PDF
 };
 

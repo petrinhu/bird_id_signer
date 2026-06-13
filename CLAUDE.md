@@ -41,6 +41,8 @@ Decisões aprovadas pelo líder supremo (petrus) via AskUserQuestion. **Fonte ca
 - **ADR-009 UI toolkit** — gtkmm-4.0 + libadwaita-1.
 - **ADR-010 Licença** — AGPL-3.0-or-later; SPDX nos fontes; `LICENSE` na raiz.
 - **ADR-011 Distribuição** — pacotes nativos RPM + DEB + PKGBUILD.
+- **ADR-012 Visualizador PDF embutido** — tela de assinatura em Layout B (viewer em cima, form embaixo) com zoom; `poppler-glib` (lib de sistema via PkgConfig, padrão do Evince) + render `cairo` em `GtkDrawingArea`; zoom/navegação/overlay de rubrica arrastável; não-PDF sem viewer (fallback). Aprovado pelo líder supremo em 2026-06-12.
+- **ADR-013 Política de assinatura e UX sem jargão** — política fixa **PAdES AD-RB** (Referência Básica, OID `2.16.76.1.7.1.11.1`), calibrada por análise de doc médico real do usuário (SOLUTI/Lacuna, sem ACT); não exposta na UI; tipo automático por extensão (PDF→PAdES, demais→CMS-attached; CMS-detached em "Avançado"); rubrica = padrão do Bird-ID, center-bottom arrastável. Data/hora vai no conteúdo assinado pelo Bird-ID, mas **não** é carimbo de tempo de ACT. Aprovado pelo líder supremo em 2026-06-12.
 
 ---
 
