@@ -5,8 +5,9 @@ projeto=assinador_digital
 re-roteamento=2026-06-13: solo->scale. Gatilho: lider supremo declarou "nao e solo, time bigtech completo"; criticidade (medico+ICP-Brasil+PII+repo publico) sobrepoe headcount=1.
 c-levels-ativos=Celso(CEO go/no-go), Capitolino(CPO), Caetano(CTO), Narciso(CISO), Claudio(CLO), Cosmo(COO)
 c-levels-dormentes=Confucio(CFO), Cicero(CRO), Camilo(CMO), Candido(CDO), Caio(CAIO) - sem receita/dados/IA/GTM
-operacionais=backend/frontend-engineer, qa-engineer, security-engineer, compliance-legal, internal-auditor, accessibility-specialist, software-architect, technical-writer
+operacionais=backend/frontend-engineer, qa-engineer, security-engineer, compliance-legal, internal-auditor, accessibility-specialist, software-architect, technical-writer, devops-sre, ux-ui-designer, ux-writer, release-manager
+operacionais-notas=devops-sre (CI/empacotamento/SBOM: F8/J2/S6); ux-ui-designer + ux-writer (Sign View Layout B redesign G9/G12, microcopia sem-jargao ADR-013); release-manager ativa em W17 (gate AUD6 / evento Release 1.0)
 cerimonia=kanban leve (ondas do TODO.md); EM e scrum-master dormentes (1 mantenedor humano)
 auditoria=completa multi-capitulo AUD1-7 (gate go/no-go pre-release, internal-auditor)
-proximo-re-roteamento=receita->CFO/CRO/CMO; multi-mantenedor->EM/scrum-master; IA feature->CAIO
-notas=Classificacao feita pela thread orquestradora (Cosimo usa Fable, indisponivel em 2026-06-13); validar com Cosimo quando Fable voltar.
+proximo-re-roteamento=receita->CFO/CRO/CMO; multi-mantenedor->EM/scrum-master; IA feature->CAIO; data pipeline->data-engineer
+notas=Validado pelo Cosimo (Opus) em 2026-06-13: porte scale-up CONFIRMADO (nao e early - Lean afrouxaria seguranca/compliance; nao e bigtech - sem multi-produto/receita/board). C-levels e cerimonia inalterados. Unico ajuste: +4 operacionais (decisao do lider supremo, todas as 4 aprovadas).
