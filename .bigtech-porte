@@ -1,5 +1,12 @@
-porte=solo
-data=2026-06-11
-variante=Pipeline-Sprint
+porte=scale
+data=2026-06-13
+variante=Pipeline-Padrao
 projeto=assinador_digital
-notas=Ferramenta pessoal, 1 usuario, sem receita, PII propria local. C-levels ativos: Celso+Caetano. Narciso consulta pontual Fase4.
+re-roteamento=2026-06-13: solo->scale. Gatilho: lider supremo declarou "nao e solo, time bigtech completo"; criticidade (medico+ICP-Brasil+PII+repo publico) sobrepoe headcount=1.
+c-levels-ativos=Celso(CEO go/no-go), Capitolino(CPO), Caetano(CTO), Narciso(CISO), Claudio(CLO), Cosmo(COO)
+c-levels-dormentes=Confucio(CFO), Cicero(CRO), Camilo(CMO), Candido(CDO), Caio(CAIO) - sem receita/dados/IA/GTM
+operacionais=backend/frontend-engineer, qa-engineer, security-engineer, compliance-legal, internal-auditor, accessibility-specialist, software-architect, technical-writer
+cerimonia=kanban leve (ondas do TODO.md); EM e scrum-master dormentes (1 mantenedor humano)
+auditoria=completa multi-capitulo AUD1-7 (gate go/no-go pre-release, internal-auditor)
+proximo-re-roteamento=receita->CFO/CRO/CMO; multi-mantenedor->EM/scrum-master; IA feature->CAIO
+notas=Classificacao feita pela thread orquestradora (Cosimo usa Fable, indisponivel em 2026-06-13); validar com Cosimo quando Fable voltar.
