@@ -76,3 +76,21 @@ regexes = [
     '''1\.2\.840\.113549\.1\.[0-9.]+''',        # PKCS (RSA, CMS)
     '''1\.2\.840\.10045\.[0-9.]+''',            # ANSI X9.62 (ECDSA)
 ]
+
+# ---------------------------------------------------------------------------
+# Allowlist 4 — PSEUDO-SEGREDOS EM TESTES UNITARIOS
+# Os testes de seguranca (redactor_test, secure_string_test, session_store_test
+# e os futuros de gateway/Q2) carregam por DESIGN strings que imitam
+# access_token, JWT, PEM, client_secret, hex-40 etc. — sao FIXTURES FAKE para
+# verificar redacao/zeragem/auth. Credencial viva NUNCA e hardcoded em teste
+# (vem sempre de fake/double). Escopado ao sufixo _test.cpp dentro de tests/:
+# NAO cobre fixtures .json (review proprio), NAO cobre codigo de producao.
+# Mesmo rigor da Allowlist 1 (libera docs/.* por path). A camada 3 (CI
+# security.yml varrendo o historico) e o code review seguem como rede: um
+# segredo VIVO num teste e bug de revisao, nao furo de scanner.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Pseudo-segredos (fixtures fake) em testes unitarios *_test.cpp"
+paths = [
+    '''tests/.*_test\.cpp''',
+]
