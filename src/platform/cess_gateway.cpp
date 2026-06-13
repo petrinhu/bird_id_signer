@@ -9,8 +9,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -101,10 +104,12 @@ document_type_string(bids::core::DocumentType type) noexcept {
 
 CessGateway::CessGateway(std::shared_ptr<bids::core::IHttpClient> http,
                          bids::platform::ILogger* logger,
-                         std::string base_url)
+                         std::string base_url,
+                         std::uint64_t max_upload_bytes)
     : http_(std::move(http)),
       logger_(logger),
-      base_url_(std::move(base_url)) {}
+      base_url_(std::move(base_url)),
+      max_upload_bytes_(max_upload_bytes) {}
 
 // ---- auth state -----------------------------------------------------------
 
@@ -170,6 +175,13 @@ CessError CessGateway::http_status_error(const HttpResponse& resp,
                            std::to_string(resp.status_code)),
         Redactor::sanitize(resp.body),
     };
+}
+
+CessError CessGateway::local_error(std::string_view context,
+                                   std::string_view reason) {
+    std::string msg =
+        "CESS " + std::string(context) + ": " + std::string(reason);
+    return CessError{0, Redactor::sanitize(msg), {}};
 }
 
 CessError CessGateway::not_implemented(std::string_view method) {
@@ -355,18 +367,150 @@ CessGateway::create_transaction(
 }
 
 // ---------------------------------------------------------------------------
-// Stubs — implementados em C2-C6 (waves seguintes). Cada um falha cedo com 501.
+// upload_document — POST /file-transfer/<tcn>/eot/<sig_id>  (C2)
 // ---------------------------------------------------------------------------
-
 std::expected<bids::core::UploadResult, CessError>
-CessGateway::upload_document(std::string_view /*tcn*/,
-                             std::string_view /*file_path*/,
-                             std::string_view /*sig_id*/) {
-    if (logger_) {
-        logger_->warn("upload_document: não implementado em W5 — vem em C1-C6");
+CessGateway::upload_document(std::string_view tcn,
+                             std::string_view file_path,
+                             std::string_view sig_id) {
+    // --- Validação de borda (fail-fast, ANTES de qualquer HTTP) --------------
+    // O conteúdo pode ser PII (doc médico): NUNCA logamos o path nem o conteúdo
+    // (um caminho pode conter nome de paciente). Logamos só metadados de
+    // contrato (tcn/sig_id), sanitizados (ADR-006).
+    if (file_path.empty()) {
+        CessError err = local_error("upload_document", "caminho de arquivo vazio");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
     }
-    return std::unexpected(not_implemented("upload_document"));
+
+    const std::filesystem::path path{file_path};
+
+    // status()/file_size() podem falhar (permissão, race); usamos a sobrecarga
+    // com error_code para nunca lançar — tratamos a falha como "ilegível".
+    std::error_code ec;
+    const auto st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        CessError err =
+            local_error("upload_document", "arquivo inexistente ou inacessível");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        CessError err =
+            local_error("upload_document", "caminho não é um arquivo regular");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const std::uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        CessError err = local_error("upload_document",
+                                    "não foi possível ler o tamanho do arquivo");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    if (size == 0) {
+        CessError err = local_error("upload_document", "arquivo vazio (0 bytes)");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+    // Teto de tamanho (defense-in-depth anti-DoS — C2/S5). Limite inclusivo:
+    // tamanho == teto é aceito; só estritamente acima é recusado. Comparamos em
+    // uint64 (file_size é uintmax_t) para não estourar.
+    if (static_cast<std::uint64_t>(size) > max_upload_bytes_) {
+        CessError err = local_error(
+            "upload_document",
+            "arquivo excede o teto de tamanho permitido (" +
+                std::to_string(static_cast<std::uint64_t>(size)) + " > " +
+                std::to_string(max_upload_bytes_) + " bytes)");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    if (logger_) {
+        // tcn é UUID (não-segredo); sig_id é id de signature_setting (não-PII).
+        // O path/conteúdo NÃO entra no log (pode ser PII de doc médico).
+        logger_->info(Redactor::sanitize(
+            "upload_document: enviando documento ao CESS (tcn=" +
+            std::string(tcn) + ", sig_id=" + std::string(sig_id) + ")"));
+    }
+
+    // --- Monta a chamada -----------------------------------------------------
+    // URL: /file-transfer/<tcn>/eot/<sig_id>. <eot>="eot": último (e único)
+    // batch deste transfer (o app envia um arquivo por transação — C2).
+    const std::string url =
+        endpoint(base_url_, "/file-transfer/" + std::string(tcn) + "/eot/" +
+                                std::string(sig_id));
+
+    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). O
+    // CurlHttpClient injeta "Accept: application/json" e Content-Type do
+    // multipart por conta própria; aqui só o Authorization.
+    std::array<std::string, 1> headers{bearer_header()};
+
+    // O transporte faz STREAMING do arquivo (curl_mime) — não carrega em RAM.
+    auto res = http_->post_multipart(url, path, /*field_name=*/"document",
+                                     std::span<const std::string>(headers));
+    if (!res) {
+        CessError err = transport_error(res.error(), "upload_document");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        CessError err = http_status_error(resp, "upload_document");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // --- Parse defensivo da resposta 2xx -------------------------------------
+    auto parsed = bids::json::parse_safe(resp.body);
+    if (!parsed) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("upload_document: resposta JSON "
+                                         "inválida: " + parsed.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // eot é a confirmação do transfer — obrigatório. Ausência/tipo errado =>
+    // contrato quebrado, falha cedo (fail-secure).
+    auto eot = bids::json::get_bool(*parsed, "eot");
+    if (!eot) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("upload_document: " + eot.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // executed_mode é metadado informativo (ex.: "batch") — opcional. Ausência
+    // é legítima; vira "". Presente com tipo errado seria contrato quebrado.
+    auto mode = bids::json::get_opt_string(*parsed, "executed_mode");
+    if (!mode) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("upload_document: " + mode.error()),
+                      Redactor::sanitize(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    if (logger_) {
+        logger_->info(Redactor::sanitize(
+            "upload_document: upload concluído (tcn=" + std::string(tcn) +
+            ", eot=" + (*eot ? "true" : "false") + ")"));
+    }
+
+    return bids::core::UploadResult{
+        .eot = *eot,
+        .executed_mode = mode->value_or(std::string{}),
+    };
 }
+
+// ---------------------------------------------------------------------------
+// Stubs — implementados em C3-C6 (waves seguintes). Cada um falha cedo com 501.
+// ---------------------------------------------------------------------------
 
 std::expected<bids::core::TransactionStatus, CessError>
 CessGateway::get_transaction(std::string_view /*tcn*/) {

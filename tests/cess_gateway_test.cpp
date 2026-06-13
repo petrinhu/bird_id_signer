@@ -9,27 +9,34 @@
 //     documents_source=UPLOAD_REFERENCE; signature_settings SOMENTE para PDF/PAdES
 //     e só quando fornecido; parse de tcn/certificate_alias; tolerância 2xx
 //     (200 OU 201 — anomalia do CESS, C3); mapeamento de erro.
+//   - upload_document (C2): POST multipart /file-transfer/<tcn>/eot/<sig_id>,
+//     campo "document"; parse de eot/executed_mode; tolerância 2xx (200 E 201);
+//     validação de arquivo na borda (existe/regular/legível) e teto de tamanho
+//     (defense-in-depth anti-DoS — recusa SEM chamar HTTP); mapeamento de erro.
 //   - revoke_session: corpo {"token":...}, sucesso em 2xx, revoked=false → erro.
 //   - auth Bearer: set_access_token / clear_access_token (estado observável via
 //     o despacho das chamadas).
 //
 // --- LIMITES DESTA WAVE (ver relatório, ACHADOS) ---------------------------
-//  * get_transaction / upload_document / join_signature / download_document são
-//    STUBS 501 (cess_gateway.cpp, W5). Logo, o PARSE de prepared_hash/tcn do GET
-//    (pedido no escopo) NÃO é exercitável ainda — testamos que o stub falha cedo
-//    com 501 (contrato atual) e o parse fica para a wave C2-C6. (ACHADO-Q2-CESS-1)
+//  * get_transaction / join_signature / download_document seguem STUBS 501
+//    (cess_gateway.cpp). O parse de prepared_hash/tcn do GET fica para C3.
+//    (ACHADO-Q2-CESS-1)
 //  * Os schemas de Authorization Basic e VCSchema são helpers PRIVADOS/static
 //    (vcschema_header/basic_header) — não acessíveis de fora e não usados por
 //    nenhum método público ainda. Não há ponto de teste observável; cobrimos o
-//    Bearer (usado por create_transaction/revoke_session). (ACHADO-Q2-CESS-2)
+//    Bearer (usado por create_transaction/upload_document/revoke_session).
+//    (ACHADO-Q2-CESS-2)
 //  * O FakeHttpClient não captura extra_headers — a string exata do header
 //    Authorization não é asserível aqui; validamos o observável (url/método/corpo
-//    e efeito). (ACHADO-Q2-FAKE-1)
+//    /field/file_path e efeito). (ACHADO-Q2-FAKE-1)
 //
 // Segredos são pseudo-valores inline (Allowlist 4 do gitleaks, tests/*_test.cpp).
 
 #include "platform/cess_gateway.h"
 
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -413,6 +420,366 @@ TEST(CessCreateTransaction, Sucesso2xxComJsonMalformadoViraCessError) {
 }
 
 // ===========================================================================
+// upload_document — POST /file-transfer/<tcn>/eot/<sig_id>  (C2)
+// ===========================================================================
+//
+// O upload lida com um arquivo REAL no disco (o CESS faz streaming via
+// curl_mime a partir do path). A borda do gateway valida o arquivo (existe /
+// regular / legível) e aplica um TETO de tamanho (defense-in-depth anti-DoS)
+// ANTES de chamar HTTP. Testes usam arquivos temporários determinísticos.
+
+namespace fs = std::filesystem;
+
+// Cria um arquivo temporário com `n` bytes 'A'. Devolve o caminho. Os arquivos
+// vivem no diretório temp do sistema sob um subdir único por teste e são
+// removidos pelo destrutor do fixture.
+class CessUpload : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = fs::temp_directory_path() /
+               ("bids_upload_test_" +
+                std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+        fs::create_directories(dir_);
+    }
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);  // best-effort; não falha o teste
+    }
+
+    [[nodiscard]] fs::path make_file(const std::string& name,
+                                     std::size_t n_bytes) {
+        const fs::path p = dir_ / name;
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        const std::string chunk(n_bytes, 'A');
+        out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        out.close();
+        return p;
+    }
+
+    fs::path dir_;
+};
+
+TEST_F(CessUpload, MontaPostMultipartParaFileTransferComCampoDocument) {
+    // URL = /file-transfer/<tcn>/eot/<sig_id>; campo do form = "document".
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path file = make_file("contrato.pdf", 1024);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string(), "default");
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_MULTIPART");
+    EXPECT_EQ(call.url,
+              "http://cess.local/file-transfer/" + std::string(kTcn) +
+                  "/eot/default");
+    EXPECT_EQ(call.field, "document");
+    EXPECT_EQ(call.body, file.string());  // file_path despachado ao transporte
+}
+
+TEST_F(CessUpload, SigIdCustomizadoVaiNaUrl) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.bin", 16);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string(), "outro-setting");
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(h.http->calls().front().url,
+              "http://cess.local/file-transfer/" + std::string(kTcn) +
+                  "/eot/outro-setting");
+}
+
+TEST_F(CessUpload, SigIdDefaultQuandoOmitido) {
+    // O default "default" do parâmetro deve compor a URL sem o caller informar.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.bin", 8);
+
+    // act — sig_id omitido
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(h.http->calls().front().url,
+              "http://cess.local/file-transfer/" + std::string(kTcn) +
+                  "/eot/default");
+}
+
+TEST_F(CessUpload, Sucesso201ParseiaEotTrueEExecutedMode) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.pdf", 256);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->eot);
+    EXPECT_EQ(res->executed_mode, "batch");
+}
+
+TEST_F(CessUpload, EotFalseEhParseadoComoFalse) {
+    // <eot>="continue" no upload → o CESS responde eot:false (mais batches por
+    // vir). O parse deve refletir isso fielmente.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":false,"executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.pdf", 64);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(res->eot);
+}
+
+TEST_F(CessUpload, ToleraStatus200ComoSucesso) {
+    // Tolerância 2xx: além do 201 do CESS, um 200 também é sucesso (a porta não
+    // compara status == 201). (nota de contrato do header)
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.pdf", 32);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
+    EXPECT_TRUE(res->eot);
+}
+
+TEST_F(CessUpload, ExecutedModeAusenteEmSucessoNaoFalha) {
+    // executed_mode é metadado informativo (não-essencial p/ o pipeline). Um 2xx
+    // com eot mas sem executed_mode não deve falhar — campo opcional, vira "".
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, R"({"tcn":"t","eot":true})"});
+    const fs::path file = make_file("doc.pdf", 32);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->eot);
+    EXPECT_TRUE(res->executed_mode.empty());
+}
+
+TEST_F(CessUpload, Status413ViraCessErrorComStatusPreservado) {
+    // Servidor recusa por tamanho (Payload Too Large) — erro de aplicação com o
+    // status preservado para diagnóstico. Aqui o arquivo está abaixo do teto
+    // local; quem recusa é o CESS.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{413, R"({"error":"too large"})"});
+    const fs::path file = make_file("doc.pdf", 128);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 413);
+}
+
+TEST_F(CessUpload, Status500ViraCessErrorComStatusPreservado) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
+    const fs::path file = make_file("doc.pdf", 128);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+}
+
+TEST_F(CessUpload, HttpErrorDeTransporteViraCessErrorStatusZero) {
+    // Rede indisponível durante o upload → CessError pré-HTTP (status 0).
+    // arrange
+    Harness h;
+    h.http->push_error(
+        HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
+    const fs::path file = make_file("doc.pdf", 128);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(res.error().message.empty());
+}
+
+TEST_F(CessUpload, Sucesso2xxComJsonMalformadoViraCessError) {
+    // Parse defensivo (fail-secure): 2xx com corpo que não é JSON → erro cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, "<<< nao json >>>"});
+    const fs::path file = make_file("doc.pdf", 64);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST_F(CessUpload, Sucesso2xxSemCampoEotObrigatorioViraCessError) {
+    // eot é o sinal de confirmação do transfer — campo obrigatório. 2xx com JSON
+    // válido mas sem eot é contrato quebrado → falha cedo (fail-secure).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, R"({"tcn":"t"})"});
+    const fs::path file = make_file("doc.pdf", 64);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("eot"));
+}
+
+TEST_F(CessUpload, EotComTipoErradoViraCessError) {
+    // eot presente mas não-booleano (ex.: string) — campo malformado é sinal de
+    // contrato quebrado, não silenciamos (get_bool falha). (fail-secure)
+    // arrange
+    Harness h;
+    h.http->push_response(
+        HttpResponse{201, R"({"tcn":"t","eot":"sim","executed_mode":"batch"})"});
+    const fs::path file = make_file("doc.pdf", 64);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, file.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST_F(CessUpload, ArquivoInexistenteRecusaSemChamarHttp) {
+    // Validação na borda: arquivo que não existe → erro claro, SEM gastar
+    // conexão (fail-fast). status 0 (pré-HTTP, falha local).
+    // arrange
+    Harness h;
+    const fs::path missing = dir_ / "nao_existe.pdf";
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, missing.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "arquivo inexistente não deve emitir requisição HTTP";
+}
+
+TEST_F(CessUpload, DiretorioNoLugarDeArquivoRecusaSemChamarHttp) {
+    // Um diretório não é arquivo regular → recusa na borda, sem HTTP.
+    // arrange
+    Harness h;
+
+    // act — passa o próprio diretório do fixture
+    auto res = h.gateway.upload_document(kTcn, dir_.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessUpload, CaminhoVazioRecusaSemChamarHttp) {
+    // arrange
+    Harness h;
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, "");
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessUpload, ArquivoVazioRecusaSemChamarHttp) {
+    // Arquivo de 0 bytes não tem o que assinar → recusa na borda, sem HTTP.
+    // arrange
+    Harness h;
+    const fs::path empty = make_file("vazio.pdf", 0);
+
+    // act
+    auto res = h.gateway.upload_document(kTcn, empty.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessUpload, ExcedeTetoDeTamanhoRecusaSemChamarHttp) {
+    // Defense-in-depth (anti-DoS / S5): arquivo acima do teto configurado é
+    // recusado ANTES de qualquer HTTP. Usa um teto minúsculo para não precisar
+    // criar um arquivo grande em disco.
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl, /*max_upload_bytes=*/100};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    const fs::path big = make_file("grande.bin", 200);  // > teto de 100
+
+    // act
+    auto res = gw.upload_document(kTcn, big.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(http->calls().empty())
+        << "acima do teto não deve emitir requisição HTTP";
+}
+
+TEST_F(CessUpload, NoTetoExatoEhAceito) {
+    // Boundary: arquivo com tamanho == teto é aceito (limite inclusivo); só
+    // estritamente acima é recusado.
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl, /*max_upload_bytes=*/100};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    http->push_response(HttpResponse{
+        201, R"({"tcn":"t","eot":true,"executed_mode":"batch"})"});
+    const fs::path at_limit = make_file("exato.bin", 100);  // == teto
+
+    // act
+    auto res = gw.upload_document(kTcn, at_limit.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(http->calls().size(), 1u);
+}
+
+// ===========================================================================
 // revoke_session — POST /revoke
 // ===========================================================================
 
@@ -500,19 +867,6 @@ TEST(CessStubsNaoImplementados, GetTransactionRetorna501SemChamarHttp) {
     EXPECT_EQ(res.error().status_code, 501);
     EXPECT_TRUE(h.http->calls().empty())
         << "stub não deve emitir requisição HTTP";
-}
-
-TEST(CessStubsNaoImplementados, UploadDocumentRetorna501SemChamarHttp) {
-    // arrange
-    Harness h;
-
-    // act
-    auto res = h.gateway.upload_document(kTcn, "/tmp/doc.pdf");
-
-    // assert
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status_code, 501);
-    EXPECT_TRUE(h.http->calls().empty());
 }
 
 TEST(CessStubsNaoImplementados, JoinSignatureRetorna501SemChamarHttp) {

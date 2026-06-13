@@ -6,7 +6,8 @@
 // Permite configurar filas de respostas (HttpResponse) e erros (HttpError).
 // Cada chamada a get/post_json/post_multipart consome um item da fila FIFO.
 // Se a fila estiver vazia, retorna HttpError{HttpErrorKind::Other, "queue empty"}.
-// Registra todas as chamadas em calls() para asserts nos testes.
+// Registra todas as chamadas em calls() para asserts nos testes (POST_MULTIPART
+// grava file_path.string() em body e o field_name do formulário em field).
 //
 // set_pinned_pubkey() é no-op: antecipa a interface do S2 sem quebrar testes atuais.
 
@@ -32,6 +33,7 @@ public:
         std::string url;
         std::string body;    // preenchido em POST_JSON (body JSON serializado)
         // POST_MULTIPART: file_path.string() gravado em body por conveniência
+        std::string field;   // POST_MULTIPART: field_name do formulário (ex.: "document")
     };
 
     // Enfileira uma resposta bem-sucedida para a próxima chamada.
@@ -61,7 +63,7 @@ public:
     get(std::string_view url,
         std::span<const std::string> /*extra_headers*/ = {},
         std::stop_token /*stop*/ = {}) override {
-        calls_.push_back(Call{"GET", std::string(url), {}});
+        calls_.push_back(Call{"GET", std::string(url), {}, {}});
         return dequeue();
     }
 
@@ -70,18 +72,19 @@ public:
               std::string_view body,
               std::span<const std::string> /*extra_headers*/ = {},
               std::stop_token /*stop*/ = {}) override {
-        calls_.push_back(Call{"POST_JSON", std::string(url), std::string(body)});
+        calls_.push_back(
+            Call{"POST_JSON", std::string(url), std::string(body), {}});
         return dequeue();
     }
 
     [[nodiscard]] std::expected<bids::core::HttpResponse, bids::core::HttpError>
     post_multipart(std::string_view url,
                    const std::filesystem::path& file_path,
-                   std::string_view /*field_name*/,
+                   std::string_view field_name,
                    std::span<const std::string> /*extra_headers*/ = {},
                    std::stop_token /*stop*/ = {}) override {
-        calls_.push_back(
-            Call{"POST_MULTIPART", std::string(url), file_path.string()});
+        calls_.push_back(Call{"POST_MULTIPART", std::string(url),
+                              file_path.string(), std::string(field_name)});
         return dequeue();
     }
 

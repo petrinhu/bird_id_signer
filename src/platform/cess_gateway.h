@@ -11,6 +11,7 @@
 // Em W5: revoke_session() implementado; demais métodos retornam stub 501.
 // C1 (W6) implementa create_transaction(); C2-C6 seguem nas waves seguintes.
 
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <string>
@@ -25,10 +26,19 @@ namespace bids::platform {
 
 class CessGateway : public bids::core::ICessGateway {
 public:
+    // Teto default de tamanho de upload (C2/S5 — defense-in-depth anti-DoS).
+    // 50 MiB: folga confortável para PDFs médicos/contratos, inclusive
+    // escaneados com imagens, barrando arquivos claramente anômalos antes de
+    // gastar conexão/banda. É POLÍTICA DE PRODUTO (configurável por construtor);
+    // valor a confirmar com o líder supremo (ver relatório, DECISÃO/ACHADO).
+    static constexpr std::uint64_t kDefaultMaxUploadBytes =
+        50ULL * 1024ULL * 1024ULL;
+
     explicit CessGateway(
         std::shared_ptr<bids::core::IHttpClient> http,
         bids::platform::ILogger* logger,
-        std::string base_url = "http://cess.local"
+        std::string base_url = "http://cess.local",
+        std::uint64_t max_upload_bytes = kDefaultMaxUploadBytes
     );
     ~CessGateway() override = default;
 
@@ -39,6 +49,11 @@ public:
     // Deve ser chamado após login bem-sucedido (A2). Move-friendly.
     void set_access_token(bids::shared::SecureString token);
     void clear_access_token();  // logout — zera o token em memória
+
+    // Teto de tamanho de upload efetivamente em uso (bytes). Diagnóstico/teste.
+    [[nodiscard]] std::uint64_t max_upload_bytes() const noexcept {
+        return max_upload_bytes_;
+    }
 
     // ---- ICessGateway -------------------------------------------------------
 
@@ -75,6 +90,7 @@ private:
     std::shared_ptr<bids::core::IHttpClient> http_;
     bids::platform::ILogger* logger_;
     std::string base_url_;
+    std::uint64_t max_upload_bytes_;          // teto de upload (C2/S5)
     bids::shared::SecureString access_token_;  // Bearer token da sessão atual
 
     // Auth header builders (privados — usados pelos métodos de instância).
@@ -97,6 +113,11 @@ private:
     // Converte HttpResponse com status>=400 em CessError{status, sanitized_body}
     [[nodiscard]] static bids::core::CessError http_status_error(
         const bids::core::HttpResponse& resp, std::string_view context);
+
+    // Falha LOCAL pré-HTTP (validação de borda: arquivo, teto de tamanho).
+    // status 0 (não houve resposta HTTP), mensagem sanitizada e sem body.
+    [[nodiscard]] static bids::core::CessError local_error(
+        std::string_view context, std::string_view reason);
 
     // Stub para métodos ainda não implementados (C1-C6)
     [[nodiscard]] static bids::core::CessError not_implemented(std::string_view method);
