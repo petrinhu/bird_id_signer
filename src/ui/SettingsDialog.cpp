@@ -9,7 +9,6 @@ namespace {
 
 // Strings padrão exibidas como dica nos campos de entrada.
 constexpr const char* kCessUrlPlaceholder = "http://cess.local";
-constexpr const char* kClientIdPlaceholder = "ID da aplicação";
 
 // Rótulos do AdwComboRow de ambiente. A ordem define o índice persistido:
 //   0 = Produção, 1 = Homologação. on_save_clicked() converte índice → string.
@@ -110,11 +109,14 @@ void SettingsDialog::build_dialog() {
     // ── Grupo: Bird-ID ───────────────────────────────────────────────────────
     GtkWidget* bird_group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(bird_group), "Bird-ID");
+    adw_preferences_group_set_description(
+        ADW_PREFERENCES_GROUP(bird_group),
+        "Credenciais do aplicativo registrado na plataforma Bird-ID. Obtenha em "
+        "developers.birdid.com.br.");
 
     client_id_row_ = adw_entry_row_new();
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(client_id_row_),
-                                  "Client ID");
-    gtk_widget_set_tooltip_text(client_id_row_, kClientIdPlaceholder);
+                                  "ID do Aplicativo");
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(bird_group), client_id_row_);
 
     // AdwPasswordEntryRow (>= 1.2) mascara o texto e oferece o botão de revelar
@@ -128,7 +130,7 @@ void SettingsDialog::build_dialog() {
                                     GTK_INPUT_PURPOSE_PASSWORD);
 #endif
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(secret_row_),
-                                  "Client Secret");
+                                  "Chave de Acesso");
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(bird_group), secret_row_);
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
@@ -199,13 +201,17 @@ void SettingsDialog::build_dialog() {
                                ADW_PREFERENCES_PAGE(page));
 #endif
 
-    // ── Pré-preenche o Client Secret a partir do keyring, se houver store ─────
+    // ── Pré-preenche ID e Chave de Acesso a partir do keyring, se houver store ─
     // O segredo já está cifrado em repouso no keyring; aqui é exibido mascarado
-    // pela AdwPasswordEntryRow. Sem store (testes) o campo nasce vazio.
+    // pela AdwPasswordEntryRow. Sem store (testes) os campos nascem vazios.
     if (store_) {
-        auto res = store_->read("client_secret");
-        if (res) {
-            gtk_editable_set_text(GTK_EDITABLE(secret_row_), res->c_str());
+        auto id_res = store_->read("client_id");
+        if (id_res) {
+            gtk_editable_set_text(GTK_EDITABLE(client_id_row_), id_res->c_str());
+        }
+        auto secret_res = store_->read("client_secret");
+        if (secret_res) {
+            gtk_editable_set_text(GTK_EDITABLE(secret_row_), secret_res->c_str());
         }
     }
 
@@ -238,6 +244,12 @@ void SettingsDialog::on_save_clicked() {
             std::cerr << "[settings] falha ao gravar client_secret no keyring: "
                       << res.error().message << '\n';
         }
+    }
+
+    // Persiste client_id no keyring (não é segredo, mas centraliza configuração
+    // para que o LoginView (G2) o encontre sem callback extra).
+    if (store_ && !client_id.empty()) {
+        static_cast<void>(store_->write("client_id", client_id));  // NOLINT(bugprone-unused-return-value)
     }
 
     if (on_saved_) {

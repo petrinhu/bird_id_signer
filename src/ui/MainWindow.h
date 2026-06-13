@@ -6,7 +6,11 @@
 #include <glibmm/dispatcher.h>
 #include <gtk/gtk.h>
 
+#include <memory>
+
+#include "core/interfaces/i_bird_id_gateway.h"
 #include "core/interfaces/i_secret_store.h"
+#include "ui/LoginView.h"
 
 // Camada Front (ADR-001): apenas UI, nenhum tipo de domínio.
 //
@@ -29,8 +33,12 @@ public:
     // store: ISecretStore repassado ao SettingsDialog (G3) para ler/gravar o
     // client_secret no keyring. Opcional — nullptr até a injeção do KeyringStore
     // pela App class (Mid) na wave seguinte; o diálogo funciona sem persistência.
+    //
+    // gateway: IBirdIdGateway (A2) repassado ao LoginView (G2). Opcional — sem
+    // ele (ou sem store) a view de login cai para o placeholder estático.
     explicit MainWindow(GtkApplication* app,
-                        bids::core::ISecretStore* store = nullptr);
+                        bids::core::ISecretStore* store = nullptr,
+                        bids::core::IBirdIdGateway* gateway = nullptr);
     ~MainWindow() = default;
 
     // Não copiável, não movível: detém um GtkWidget* e um Glib::Dispatcher
@@ -58,6 +66,8 @@ private:
     View m_current_view{View::Login};
     Glib::Dispatcher m_dispatcher;
     bids::core::ISecretStore* m_store{nullptr};  // para o SettingsDialog (G3)
+    bids::core::IBirdIdGateway* m_gateway{nullptr};  // para o LoginView (G2)
+    std::unique_ptr<ui::LoginView> m_login_view;  // G2 — tela de login real
     GtkWidget* m_dynamic_title{nullptr};  // AdwWindowTitle: badge de sessão (G8)
     GtkWidget* m_logout_btn{nullptr};     // botão de logout (G8)
 

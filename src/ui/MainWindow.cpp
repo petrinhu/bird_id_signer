@@ -50,8 +50,9 @@ const char* view_name(View view) {
 
 }  // namespace
 
-MainWindow::MainWindow(GtkApplication* app, bids::core::ISecretStore* store)
-    : m_store{store} {
+MainWindow::MainWindow(GtkApplication* app, bids::core::ISecretStore* store,
+                       bids::core::IBirdIdGateway* gateway)
+    : m_store{store}, m_gateway{gateway} {
     m_window = adw_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(m_window), "Assinador Digital Bird-ID");
     gtk_window_set_default_size(GTK_WINDOW(m_window), 720, 540);
@@ -126,8 +127,20 @@ void MainWindow::on_settings_clicked(GtkButton* /*btn*/, gpointer data) {
 void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
     m_view_stack = adw_view_stack_new();
 
-    adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
-                             make_login_placeholder(), kViewLoginName);
+    // G2 — usa o LoginView real quando há gateway e store injetados; caso
+    // contrário cai para o placeholder estático (testes / wiring incompleto).
+    if (m_gateway && m_store) {
+        m_login_view = std::make_unique<ui::LoginView>(m_gateway, m_store);
+        m_login_view->set_on_login_success([this]() {
+            // Re-lê o token do keyring, atualiza o badge e navega (G8).
+            check_session_on_startup();
+        });
+        adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
+                                 m_login_view->widget(), kViewLoginName);
+    } else {
+        adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
+                                 make_login_placeholder(), kViewLoginName);
+    }
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
                              make_sign_placeholder(), kViewSignName);
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),

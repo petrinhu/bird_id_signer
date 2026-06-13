@@ -12,6 +12,8 @@
 
 #include <memory>
 
+#include "platform/bird_id_gateway.h"
+#include "platform/http_client.h"
 #include "platform/keyring_store.h"
 #include "shared/secure_string.h"
 #include "ui/MainWindow.h"
@@ -42,13 +44,24 @@ int main(int argc, char* argv[]) {
         static std::unique_ptr<bids::platform::KeyringStore> store;
         store = std::make_unique<bids::platform::KeyringStore>();
 
+        // CurlHttpClient (F2) é o transporte único compartilhado; BirdIdGateway
+        // (A2) o injeta no LoginView (G2) via MainWindow. ILogger entra em G11
+        // (por ora nullptr → no-op). Statics: vivem enquanto a janela referencia.
+        static std::shared_ptr<bids::platform::CurlHttpClient> http_client;
+        http_client = std::make_shared<bids::platform::CurlHttpClient>();
+
+        static std::unique_ptr<bids::platform::BirdIdGateway> gateway;
+        gateway = std::make_unique<bids::platform::BirdIdGateway>(
+            http_client, store.get(), nullptr /* ILogger: G11 */);
+
         // ui::MainWindow detém o GtkWidget* da janela e um Glib::Dispatcher; não
         // pode ser destruído enquanto a janela estiver aberta. Um static local
         // dá-lhe lifetime de processo (destruído após app->run() retornar),
         // cobrindo toda a vida da janela. O reset torna uma eventual re-ativação
         // segura (substitui a instância anterior em vez de vazar uma nova).
         static std::unique_ptr<ui::MainWindow> window;
-        window = std::make_unique<ui::MainWindow>(c_app, store.get());
+        window = std::make_unique<ui::MainWindow>(c_app, store.get(),
+                                                  gateway.get());
         window->present();
     });
 
