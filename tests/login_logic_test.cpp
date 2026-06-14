@@ -25,6 +25,7 @@
 
 #include "core/interfaces/i_secret_store.h"
 #include "platform/test_doubles/fake_secret_store.h"
+#include "shared/secure_string.h"
 
 namespace {
 
@@ -32,8 +33,10 @@ using bids::core::ISecretStore;
 using bids::core::SecretError;
 using bids::core::SecretErrorKind;
 using bids::platform::test_doubles::FakeSecretStore;
+using bids::shared::SecureString;
 using bids::ui::is_pending_status;
 using bids::ui::resolve_credential;
+using bids::ui::resolve_credential_secure;
 
 // ===========================================================================
 // is_pending_status — semântica de polling do QR/Push
@@ -146,6 +149,92 @@ TEST(ResolveCredential, ClientSecret_KeyringTemPrioridadeSobreDefault) {
 
     EXPECT_EQ(resolve_credential(&store, "client_secret", "secret-embarcado"),
               "secret-do-usuario");
+}
+
+// ===========================================================================
+// resolve_credential_secure — S12: client_secret nasce como SecureString
+// ===========================================================================
+//
+// Hardening do achado G2-SEC-1: a versao "_secure" devolve um SecureString
+// (mlock + explicit_bzero) em vez de std::string cru, adotando a protecao de
+// memoria JA NA LEITURA do keyring — encurta ao minimo a janela em que o segredo
+// vive como std::string swappavel. Mesma semantica de prioridade
+// (keyring > default embarcado) de resolve_credential; aqui o contrato extra e o
+// TIPO de retorno (SecureString) e o conteudo resolvido.
+
+TEST(ResolveCredentialSecure, KeyringComValor_RetornaSecureStringComOValor) {
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_secret", "secret-do-usuario").has_value());
+
+    const SecureString s =
+        resolve_credential_secure(&store, "client_secret", "secret-embarcado");
+
+    EXPECT_EQ(s.view(), "secret-do-usuario");
+    EXPECT_FALSE(s.empty());
+}
+
+TEST(ResolveCredentialSecure, KeyringMiss_RecaiNoFallbackEmbarcado) {
+    FakeSecretStore store;  // nada gravado -> NotFound
+
+    const SecureString s =
+        resolve_credential_secure(&store, "client_secret", "secret-embarcado");
+
+    EXPECT_EQ(s.view(), "secret-embarcado");
+}
+
+TEST(ResolveCredentialSecure, KeyringComStringVazia_RecaiNoFallback) {
+    // Mesma regra do resolve_credential: presente-porem-vazio NAO conta como
+    // override (do contrario o app entraria "configurado" com secret em branco).
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_secret", "").has_value());
+
+    const SecureString s =
+        resolve_credential_secure(&store, "client_secret", "secret-embarcado");
+
+    EXPECT_EQ(s.view(), "secret-embarcado");
+}
+
+TEST(ResolveCredentialSecure, StoreNulo_RetornaFallback) {
+    const SecureString s =
+        resolve_credential_secure(nullptr, "client_secret", "secret-embarcado");
+
+    EXPECT_EQ(s.view(), "secret-embarcado");
+}
+
+TEST(ResolveCredentialSecure, FallbackVazioComKeyringMiss_RetornaSecureStringVazia) {
+    // Estado "Aplicativo nao configurado": sem override e sem default embarcado.
+    FakeSecretStore store;
+
+    const SecureString s = resolve_credential_secure(&store, "client_secret", "");
+
+    EXPECT_TRUE(s.empty());
+    EXPECT_EQ(s.view(), "");
+}
+
+TEST(ResolveCredentialSecure, FallbackNullptr_RetornaSecureStringVazia_SemUB) {
+    // O chamador pode passar fallback nullptr; nao deve construir a partir de
+    // ponteiro nulo (mesma defesa do resolve_credential).
+    FakeSecretStore store;
+
+    const SecureString s =
+        resolve_credential_secure(&store, "client_secret", nullptr);
+
+    EXPECT_TRUE(s.empty());
+}
+
+TEST(ResolveCredentialSecure, ParidadeDeResolucaoComResolveCredential) {
+    // O caminho _secure deve resolver para EXATAMENTE o mesmo valor logico que o
+    // resolve_credential (std::string) — so muda o tipo/protecao de memoria, nunca
+    // a decisao keyring>fallback. Trava essa equivalencia.
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_secret", "abc123").has_value());
+
+    const std::string plain =
+        resolve_credential(&store, "client_secret", "fb");
+    const SecureString sec =
+        resolve_credential_secure(&store, "client_secret", "fb");
+
+    EXPECT_EQ(sec.view(), plain);
 }
 
 }  // namespace

@@ -152,7 +152,10 @@ void LoginView::build_widget() {
 bool LoginView::has_credentials() const {
     const std::string id = bids::ui::resolve_credential(
         m_store, "client_id", bids::platform::kDefaultClientId);
-    const std::string secret = bids::ui::resolve_credential(
+    // client_secret e SEGREDO: resolve direto p/ SecureString (mlock + zeragem),
+    // nunca materializa o secret como std::string cru aqui (S12). So precisamos do
+    // "tem ou nao tem" — checamos .empty() do SecureString.
+    const bids::shared::SecureString secret = bids::ui::resolve_credential_secure(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
     return !id.empty() && !secret.empty();
 }
@@ -408,12 +411,14 @@ void LoginView::start_otp_login() {
 
     std::string client_id = bids::ui::resolve_credential(
         m_store, "client_id", bids::platform::kDefaultClientId);
-    std::string client_secret = bids::ui::resolve_credential(
+    // client_secret nasce como SecureString (mlock + zeragem) — nunca como
+    // std::string cru movido entre threads (S12 / achado G2-SEC-1).
+    bids::shared::SecureString client_secret = bids::ui::resolve_credential_secure(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
 
     if (client_id.empty() || client_secret.empty()) {
         wipe(otp_plain);
-        wipe(client_secret);
+        client_secret.clear();  // zera o SecureString (explicit_bzero)
         show_error(
             "Configure as credenciais Bird-ID em Configurações antes de fazer "
             "login.");
@@ -427,7 +432,8 @@ void LoginView::start_otp_login() {
 }
 
 void LoginView::do_login(std::string cpf, std::string otp_plain,
-                         std::string client_id, std::string client_secret) {
+                         std::string client_id,
+                         bids::shared::SecureString client_secret) {
     // Worker (ADR-004): NUNCA toca GTK; comunica via post_outcome → dispatcher.
 
     // Descoberta de provider é best-effort: erro aqui não bloqueia o login.
@@ -439,14 +445,17 @@ void LoginView::do_login(std::string cpf, std::string otp_plain,
 
     bids::core::PwdAuthorizeRequest req;
     req.client_id = std::move(client_id);
-    req.client_secret = bids::shared::SecureString(client_secret);
+    // client_secret JÁ é SecureString (S12): move direto, sem cópia intermediária
+    // em std::string. O move deixa o parâmetro local vazio (zeragem garantida no
+    // destrutor do SecureString de origem).
+    req.client_secret = std::move(client_secret);
     req.cpf = cpf;
     req.otp = bids::shared::SecureString(otp_plain);
     req.scope = "signature_session";
     req.provider = std::move(provider);
 
-    // Buffers de origem já copiados para SecureString: zera agora (ADR-006).
-    wipe(client_secret);
+    // O buffer de origem do OTP já foi copiado para SecureString: zera agora
+    // (ADR-006). O client_secret já é SecureString (sem std::string cru a zerar).
     wipe(otp_plain);
 
     auto result = m_gateway->pwd_authorize(req);
@@ -473,11 +482,12 @@ void LoginView::enter_qr_mode() {
 
     std::string client_id = bids::ui::resolve_credential(
         m_store, "client_id", bids::platform::kDefaultClientId);
-    std::string client_secret = bids::ui::resolve_credential(
+    // client_secret nasce como SecureString (S12) — ver start_otp_login.
+    bids::shared::SecureString client_secret = bids::ui::resolve_credential_secure(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
 
     if (client_id.empty() || client_secret.empty()) {
-        wipe(client_secret);
+        client_secret.clear();  // zera o SecureString (explicit_bzero)
         show_error(
             "Configure as credenciais Bird-ID em Configurações antes de fazer "
             "login.");
@@ -513,16 +523,15 @@ void LoginView::leave_qr_mode() {
 }
 
 void LoginView::start_qr_flow(std::string cpf, std::string client_id,
-                              std::string client_secret) {
+                              bids::shared::SecureString client_secret) {
     // Worker QR (ADR-004): NUNCA toca GTK. Arma o overlay via m_qr_dispatcher e
     // segue no polling no mesmo worker.
     bids::core::StartPushRequest req;
     req.client_id = std::move(client_id);
-    req.client_secret = bids::shared::SecureString(client_secret);
+    // client_secret JÁ é SecureString (S12): move direto, sem std::string cru.
+    req.client_secret = std::move(client_secret);
     req.cpf_cnpj = cpf;
     req.scope = "signature_session";
-
-    wipe(client_secret);
 
     auto started = m_gateway->start_push(req);
     if (!started) {

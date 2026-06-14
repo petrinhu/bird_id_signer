@@ -18,6 +18,7 @@
 
 #include "core/interfaces/i_bird_id_gateway.h"
 #include "core/interfaces/i_secret_store.h"
+#include "shared/secure_string.h"
 #include "ui/QrOverlay.h"
 
 namespace ui {
@@ -100,15 +101,19 @@ private:
     void clear_error();
 
     // fluxo OTP ------------------------------------------------------------
+    // client_secret trafega como SecureString (move-only) entre threads: o
+    // segredo nunca existe como std::string cru/swappavel fora do keyring (S12 /
+    // achado G2-SEC-1). otp_plain segue como std::string e e zerado via wipe().
     void start_otp_login();
     void do_login(std::string cpf, std::string otp_plain,
-                  std::string client_id, std::string client_secret);
+                  std::string client_id,
+                  bids::shared::SecureString client_secret);
 
     // fluxo QR/Push --------------------------------------------------------
     void enter_qr_mode();
     void leave_qr_mode();
     void start_qr_flow(std::string cpf, std::string client_id,
-                       std::string client_secret);
+                       bids::shared::SecureString client_secret);
     void run_qr_polling(std::stop_token st, std::string short_token);
 
     // helpers --------------------------------------------------------------
