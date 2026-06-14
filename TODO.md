@@ -4,6 +4,8 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 
 > **Disciplina de testes — TDD (decisão do líder supremo 2026-06-12):** todo item daqui em diante segue **red-green-refactor**, com o teste escrito **antes/junto** do código, nunca depois. A **Definition of Done inclui testes**: sem teste significativo, o item **não** é "Concluído". Reconhecimento de débito: os itens marcados ✅ até aqui foram entregues **sem testes** (6.6k linhas de `src/` × ~0 de `tests/`, só um placeholder). **`Q1`–`Q3` quitam esse débito no código crítico** (segurança, gateways, domínio) **antes** de o pipeline (W7+) prosseguir. Cobertura significativa, não vaidade; **execução por `qa-engineer`**, nunca inline.
 
+> **Testes não-unitários e auditorias (skill `tab_pendencias`, atualizada 2026-06-13):** os testes *downstream* (`TST-*` — análise estática, fuzzing, scanning de binário, rede, pre-CI) e os capítulos de auditoria (`AUD-*`) estão catalogados em **`TESTES.md`** e **`AUDITORIAS.md`** (podados ao stack C++/rede/UI/cripto). `TST-*` ridem na onda **após** a implementação que cobrem; `AUD-*` na onda final, *downstream* de código **e** teste. O teste **unitário** não vira item (é TDD red-green-refactor; o hook `tdd-guard` ainda **não** está ativo neste projeto — ativar recomendado). A **tabela de scoring WSJF** ao final justifica a priorização (AGILE §17.2, obrigatória em scale-up).
+
 > Arquitetura aprovada pelo usuário (petrus, líder supremo) via AskUserQuestion. Decisões registradas como ADRs (detalhe canônico aqui; o `CLAUDE.md` referencia este bloco — hub-and-spoke):
 >
 > - **ADR-001 Camadas** — 4 camadas + 1 vocabulário neutro: Front (`src/ui/`) / Mid (`src/app/`) / Back (`src/core/`) / Foundation (`src/platform/`) / **Shared (`src/shared/`)** — camada neutra acessível por todos os layers sem criar ciclo de dependência (ex.: `SecureString`, decidido pelo líder supremo em 2026-06-12). Esclarecimentos: (a) **modelos de domínio** (`TransactionContext`, `OAuthToken`, `FlowState`, Certificado, Usuario, Documento, TransacaoCESS) vivem no **Back (`src/core/`)**, SEM dependência de plataforma; (b) o **orquestrador I1 vive no Mid (`src/app/`)**, sem incluir gtkmm — expõe progresso via *callback* que a Front liga ao `Glib::Dispatcher`; (c) a Foundation contém só **mecanismo** (adapters libcurl/libsecret, `Redactor`), nunca tipos de domínio.
@@ -71,6 +73,11 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | C7 | W14 | CESS | Validação de assinatura: POST /validator-service (type, signature file, document file para detached) (herda F4) | Média | I1, F4 | Baixa | ⏳ Pendente | — |
 | T0 | W14 | Qualidade | Testes unitários do orquestrador I1 + SAGA com *test doubles* (F4b): cada branch de falha e cada compensação, **sem rede** | Alta | I1, F4b | Média | ⏳ Pendente | — |
 | T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta | Alta | I1 | Média | ⏳ Pendente | — |
+| TST-T7 | W14 | Testes | **[TST]** Scanning de binário: `checksec`/`hardening-check` valida as flags de hardening (S4) no binário de release — **fecha antes de J2** (ver `TESTES.md`) | Média | S4 | Baixa | ⏳ Pendente | — |
+| TST-T2 | W14 | Testes | **[TST]** Análise estática como **gate no CI** (Forgejo F8): `cppcheck` + `clang-tidy` bloqueando *merge*, além do clang-tidy local (ver `TESTES.md`) | Média | F8, I1 | Baixa | ⏳ Pendente | — |
+| TST-T15 | W14 | Testes | **[TST]** Pre-CI: `scripts/preci.sh` espelha a suíte do CI localmente (build + ctest + lint + scan) antes do push (ver `TESTES.md`) | Média | F8 | Baixa | ⏳ Pendente | — |
+| TST-T9 | W14 | Testes | **[TST]** Teste de rede: TLS (`VERIFYPEER`/`VERIFYHOST` + pinning S2), timeouts (F2b), contra homologação (ver `TESTES.md`) | Média | S2, F2b, T1 | Média | ⏳ Pendente | — |
+| TST-T3 | W14 | Testes | **[TST]** Fuzzing de inputs (libFuzzer): parsing de JSON (respostas CESS/Bird-ID) e PDF (viewer G12); harness por alvo + corpus + ASan (ver `TESTES.md`) | Média | F3, S5, G12 | Alta | ⏳ Pendente | — |
 | S11 | W14 | Auth | **[achado Q2-BIRD-1, Média]** Alinhar o polling Push/QR no **status 202**: `bird_id_gateway.cpp` classifica toda a família 2xx como sucesso (exige `access_token`+`expires_in`), mas `i_bird_id_gateway.h` documenta `202=pendente`; hoje funciona por acaso (LoginView trata 202 como "aguardando"). **Confirmar em homologação (T1)** o que o Bird-ID devolve no polling pendente e alinhar doc↔impl (tratar 202 / 200-sem-token como "aguardando" explícito, não erro de corpo) | Média | F7, T1 | Baixa | ⏳ Pendente | — |
 | Q4 | W14 | Qualidade | **[débito TDD legado]** Testes do código legado **fora do crítico** (Q1-Q3 cobriram segurança/gateways/domínio): lógica testável de G2 (`resolve_credential`, `is_pending_status`, `has_credentials`), G3 (`is_http_non_loopback`/validação de URL e loopback), G8 (cálculo de expiração e badge de sessão), A4/A5/S2. Fecha a cobertura mínima antes do release (DoD do TDD); demais UI cavalga com a próxima vez que for tocada | Média | G2, G3, G8, A4, A5 | Média | ⏳ Pendente | — |
 | S9 | W14 | Segurança | **[débito/achado Q1]** Mecanismo seguro de **credencial bundled**: `src/platform/app_credentials.h` é `.h`, logo vai ao repo PÚBLICO (resgatado por `!*.h`) **mesmo se receber `client_secret` real** → vazamento (Codeberg + IDrive). **DECIDIR** com o líder supremo: (a) injeção em build-time (`app_credentials.h.in` + `-DCLIENT_SECRET=` no CMake; gerado ignorado), ou (b) sem bundle — só placeholders vazios + config obrigatória via keyring (F6/G3). Até decidir, `app_credentials.h` fica **vazio** | Alta | G3, F6 | Média | 🎨 Pendente design | — |
@@ -83,8 +90,65 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | AUD3 | W17 | Auditoria | **[gate pré-release]** Capítulo **Qualidade/testes** (`qa-engineer`): cobertura significativa (anti-vaidade) de Q1-Q5/T0-T2, gaps conhecidos (S10/S11/Q5), estratégia vs DoD TDD, determinismo/flakiness, ASan/UBSan. Achados → `docs/auditoria/` | Alta | T0, T1, Q4, Q5 | Média | ⏳ Pendente | — |
 | AUD4 | W17 | Auditoria | **[gate pré-release]** Capítulo **Acessibilidade** (`accessibility-specialist`): WCAG 2.2 AA da UI gtkmm/libadwaita (G1-G12), navegação por teclado, leitor de tela Orca, contraste, foco, rótulos sem jargão (ADR-013). Achados → `docs/auditoria/` | Média | G7, G9, G12 | Média | ⏳ Pendente | — |
 | AUD5 | W17 | Auditoria | **[gate pré-release]** Capítulo **Arquitetura** (`software-architect`): conformidade com ADR-001 (4+1 camadas sem ciclo), aderência aos ADR-002..013, débito técnico, fronteiras Front/Mid/Back/Foundation/Shared. Achados → `docs/auditoria/` | Média | I1 | Média | ⏳ Pendente | — |
-| AUD6 | W18 | Auditoria | **[gate go/no-go do 1.0]** Consolidação do **dossiê de auditoria** (`internal-auditor`): reúne AUD1-AUD5 num livro coeso em `docs/auditoria/` com **índice mestre**, dedup e classifica achados (CRÍTICO/IMPORTANTE/COSMÉTICO), rastreia **remediação + re-teste**, emite parecer go/no-go do Release 1.0. **Bloqueia o release até CRÍTICOS resolvidos** | Alta | AUD1, AUD2, AUD3, AUD4, AUD5 | Média | ⏳ Pendente | — |
+| AUD-DEPS | W17 | Auditoria | **[gate pré-release]** Capítulo **Dependências/Acoplamento** (`software-architect`): grafo de deps, ciclos entre camadas (ADR-001), licenças (complementa o SBOM de S6) (ver `AUDITORIAS.md`) | Média | I1, S6, F0 | Baixa | ⏳ Pendente | — |
+| AUD-COV | W17 | Auditoria | **[gate pré-release]** Capítulo **Cobertura de testes** (`qa-engineer`): cobertura significativa (lcov/gcov) nos módulos críticos, anti-vaidade; insumo de AUD3/AUD6 (ver `AUDITORIAS.md`) | Média | T0, T1, Q4, Q5 | Média | ⏳ Pendente | — |
+| AUD-API | W17 | Auditoria | **[gate pré-release]** Capítulo **API/Contratos** (`security-engineer` + `backend-engineer`): contratos Bird-ID/CESS consumidos — status codes, auth (Basic/Bearer/VCSchema), anomalia 201 do GET, aderência ao contrato (ver `AUDITORIAS.md`) | Média | I1, T1, C7 | Média | ⏳ Pendente | — |
+| AUD-FRAMEWORK | W17 | Auditoria | **[gate pré-release]** Capítulo **Framework gtkmm** (`frontend-engineer` + `ux-ui-designer`): signals/slots, model/view, lifecycle de widgets, threading `Glib::Dispatcher` (ADR-004), i18n (ver `AUDITORIAS.md`) | Baixa | G7, G12 | Média | ⏳ Pendente | — |
+| AUD-LANG | W17 | Auditoria | **[gate pré-release]** Capítulo **Idiomas C++23** (`software-architect`): clang-tidy `modernize` + `cppcoreguidelines`, RAII, `std::expected` (ver `AUDITORIAS.md`) | Baixa | I1, TST-T2 | Média | ⏳ Pendente | — |
+| AUD6 | W18 | Auditoria | **[gate go/no-go do 1.0]** Consolidação do **dossiê de auditoria** (`internal-auditor`): reúne AUD1-AUD5 + AUD-COV/DEPS/LANG/FRAMEWORK/API num livro coeso em `docs/auditoria/` com **índice mestre**, dedup e classifica achados (CRÍTICO/IMPORTANTE/COSMÉTICO), rastreia **remediação + re-teste**, emite parecer go/no-go do Release 1.0. **Bloqueia o release até CRÍTICOS resolvidos** | Alta | AUD1, AUD2, AUD3, AUD4, AUD5, AUD-COV, AUD-DEPS, AUD-LANG, AUD-FRAMEWORK, AUD-API | Média | ⏳ Pendente | — |
 | I2 | W19 | Integração | **[pós-1.0]** Orquestrador de **assinatura em lote** (1–10 arquivos) no **Mid (`src/app/`)**, sem gtkmm: generaliza I1 para N documentos — CESS cria transação com N documentos (`document[0..n]`) ou N TCNs; Bird-ID assina os N `prepared_hash` em **uma** requisição via `hashes[]` (reutiliza `scope=signature_session`, ADR-008); join + download por documento; SAGA com compensação **por item** e relatório de **falha parcial** (um erro isolado não aborta o lote inteiro); propaga `std::stop_source`; **teto de 10 arquivos** validado na borda (S5) | Média | I1, T0 | Alta | ⏳ Pendente | — |
 | T2 | W19 | Qualidade | **[pós-1.0]** Testes do orquestrador de lote I2 com *test doubles* (F4b): lote parcial (alguns OK / alguns falham), compensação por item, cancelamento no meio do lote, limite de 10, **sem rede** (cavalga com I2, shift-left) | Alta | I2, F4b | Média | ⏳ Pendente | — |
 | G11 | W20 | GUI | **[pós-1.0]** UI de **assinatura em lote**: file picker **multi-seleção** (até 10, com validação do teto), lista de status por arquivo (fila / preparando / assinando / ✅ / ❌ com motivo), barra de progresso agregada, resultado consolidado (pasta de saída + por-arquivo), **Cancelar** o lote (aciona o `stop_source` de I2) | Média | I2, G4, G7 | Média | ⏳ Pendente | — |
 | AUD7 | W21 | Auditoria | **[pós-1.0, Fase 12.6]** Re-auditoria pós-lançamento (`internal-auditor`): re-verifica achados remediados do dossiê, avalia riscos novos pós-release (CVEs em deps, mudanças, lote I2/G11), atualiza `docs/auditoria/`. Cadência recorrente | Baixa | AUD6 | Média | ⏳ Pendente | — |
+
+---
+
+## Scoring WSJF (priorização — AGILE §17.2, obrigatório em scale-up)
+
+> Justifica o WSJF de cada item **pendente** + os novos `TST-*`/`AUD-*`. `CoD = Valor + Criticidade temporal + Redução de risco`; `WSJF = CoD / Job Size`. Consolidado de **4 lentes** (`software-architect`=dependência/fundação, `product-manager`=CoD, `engineering-manager`=Job Size, `scrum-master`=ondas), papel do Cosmo (COO) exercido na thread.
+>
+> **Atenção (anti-leitura-errada):** a ordem de execução da tabela acima é **topological-primeiro** (por onda/pré-requisito); o WSJF só reordena **dentro** de cada onda. Por isso `I1` (WSJF 3.9, mas **fundação/hub** — pré-req de ~10 itens) fica em W13 apesar do score baixo: errar nele é o retrabalho mais caro. Idem `G12`/`J2` (épicos de alto Job Size).
+
+| Rank | ID | Valor | Criticidade | Red.Risco | CoD | Job Size | WSJF |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | S7 | 13 | 14 | 14 | 41 | 3 | 13.7 |
+| 2 | C6 | 19 | 18 | 17 | 54 | 4 | 13.5 |
+| 3 | S9 | 13 | 17 | 19 | 49 | 4 | 12.3 |
+| 4 | G5 | 14 | 13 | 9 | 36 | 3 | 12.0 |
+| 5 | TST-T7 | 10 | 11 | 15 | 36 | 3 | 12.0 |
+| 6 | C4 | 20 | 19 | 16 | 55 | 5 | 11.0 |
+| 7 | G7 | 16 | 15 | 10 | 41 | 4 | 10.3 |
+| 8 | G2 | 18 | 17 | 14 | 49 | 5 | 9.8 |
+| 9 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
+| 10 | C5 | 20 | 19 | 16 | 55 | 6 | 9.2 |
+| 11 | C7 | 12 | 11 | 12 | 35 | 4 | 8.8 |
+| 12 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
+| 13 | S5 | 15 | 16 | 18 | 49 | 6 | 8.2 |
+| 14 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
+| 15 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
+| 16 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
+| 17 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
+| 18 | S10 | 7 | 6 | 9 | 22 | 3 | 7.3 |
+| 19 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
+| 20 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
+| 21 | T0 | 16 | 15 | 18 | 49 | 7 | 7.0 |
+| 22 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
+| 23 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
+| 24 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
+| 25 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
+| 26 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
+| 27 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
+| 28 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
+| 29 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
+| 30 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
+| 31 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
+| 32 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
+| 33 | I1 | 20 | 20 | 18 | 58 | 15 | 3.9 |
+| 34 | Q5 | 9 | 8 | 12 | 29 | 8 | 3.6 |
+| 35 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
+| 36 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
+| 37 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
+| 38 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
+| 39 | G12 | 11 | 9 | 8 | 28 | 14 | 2.0 |
+| 40 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
+| 41 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
