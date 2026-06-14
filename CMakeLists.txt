@@ -82,6 +82,16 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(nlohmann_json googletest)
 
+# B1 — PIC nos alvos do gtest/gmock (decisao do lider supremo 2026-06-14, Opcao B
+# cirurgica). O hardening S4 (abaixo) aplica -fPIE/-pie em Release via
+# add_compile_options/add_link_options; como esse bloco roda APOS o
+# FetchContent_MakeAvailable, os alvos do gtest nao herdam -fPIE e seus .o ficam
+# nao-PIC -> o link -pie dos executaveis de teste falha (R_X86_64_32). Marcar so
+# o gtest/gmock como PIC resolve o link SEM tocar o hardening do binario de
+# produto (intacto). Test-only: zero efeito no app distribuido.
+set_target_properties(gtest gtest_main gmock gmock_main
+    PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ---------------------------------------------------------------------------
 # S4 — Hardening de build. SÓ em Release/RelWithDebInfo (single-config: Ninja/Make).
 #
