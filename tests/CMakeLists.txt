@@ -42,6 +42,7 @@ add_executable(bird_id_signer_tests
     signature_settings_test.cpp
     sign_flow_contracts_test.cpp
     sign_orchestrator_test.cpp
+    sign_flow_runner_test.cpp
 )
 
 target_link_libraries(bird_id_signer_tests PRIVATE

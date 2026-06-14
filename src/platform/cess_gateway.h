@@ -83,12 +83,16 @@ public:
                    const bids::core::JoinSignatureRequest& request) override;
 
     // GET /file-transfer/<tcn>/<doc_id> (C6) — baixa o documento assinado e o
-    // grava em dest_path. Anti path-traversal (CWE-22/S5) na borda + escrita
-    // atômica com permissões 0600 (PII médica). Retorna void (efeito = arquivo).
+    // grava em base_dir/filename (F8/§10.1: base CONFIÁVEL + filename
+    // NÃO-confiável). Anti path-traversal (CWE-22/S5) na borda: filename validado
+    // como basename puro + ancorado na base + contenção canônica fail-secure;
+    // escrita atômica com permissões 0600 (PII médica). Retorna void (efeito =
+    // arquivo).
     [[nodiscard]] std::expected<void, bids::core::CessError>
     download_document(std::string_view tcn,
                       int doc_id,
-                      std::string_view dest_path) override;
+                      std::string_view base_dir,
+                      std::string_view filename) override;
 
 private:
     std::shared_ptr<bids::core::IHttpClient> http_;
@@ -134,17 +138,19 @@ private:
     parse_transaction_status(int http_status, std::string_view context,
                              const std::string& body);
 
-    // Anti path-traversal (CWE-22 / S5 — C6 download). dest_path é tratado como
-    // POTENCIALMENTE PERIGOSO (seu basename pode derivar do original_file_name
-    // vindo do CESS, fonte não-confiável). Aplica defesa em duas camadas e
-    // devolve o caminho CANÔNICO validado, ou CessError local (status 0) SEM
-    // tocar a rede. Ver cess_gateway.cpp p/ o modelo de defesa documentado.
-    //   (1) basename puro: último componente != ".."/"."/vazio e sem separador;
-    //   (2) contenção canônica: weakly_canonical(dest_path) dentro do pai
-    //       canônico real (pega symlink do pai que aponte p/ fora).
+    // Anti path-traversal (CWE-22 / S5 — C6 download). F8 (§10.1): recebe base
+    // CONFIÁVEL + filename NÃO-confiável (deriva do original_file_name do CESS).
+    // Devolve o caminho CANÔNICO validado (base canônica / filename), ancorado e
+    // contido na base, ou CessError local (status 0) SEM tocar a rede. Ver
+    // cess_gateway.cpp p/ o modelo de defesa documentado:
+    //   (1) filename é BASENAME PURO: != ".."/"."/vazio e sem "/"/"\\";
+    //   (2) base_dir resolve para um diretório REAL (weakly_canonical + is_directory);
+    //   (3) anti-symlink no destino + contenção canônica: (base_canon / filename)
+    //       re-canonicalizado deve permanecer DENTRO de base_canon (pega symlink do
+    //       filename — e da própria base — que aponte p/ fora). Fail-secure.
     [[nodiscard]] static std::expected<std::filesystem::path,
                                        bids::core::CessError>
-    validate_dest_path(std::string_view dest_path);
+    resolve_dest_path(std::string_view base_dir, std::string_view filename);
 
     // Escrita ATÔMICA do conteúdo baixado (C6). Grava em arquivo temporário no
     // MESMO diretório do destino (permissões 0600 — PII médica) e faz rename

@@ -35,6 +35,12 @@ public:
 
     [[nodiscard]] std::expected<void, bids::core::SecretError>
     write(std::string_view key, std::string_view value) override {
+        if (fail_writes_) {
+            // Simula keyring indisponível na escrita (degradação — ADR-006).
+            return std::unexpected(bids::core::SecretError{
+                bids::core::SecretErrorKind::BackendUnavailable,
+                "FakeSecretStore: writes desabilitadas (teste)"});
+        }
         store_[std::string(key)] = std::string(value);
         return {};
     }
@@ -56,11 +62,19 @@ public:
     // Retorna o número de chaves presentes.
     [[nodiscard]] std::size_t size() const noexcept { return store_.size(); }
 
+    // Faz as próximas write() falharem com BackendUnavailable (simula keyring
+    // indisponível — testa a degradação segura do chamador, ADR-006).
+    void set_fail_writes(bool fail) noexcept { fail_writes_ = fail; }
+
     // Limpa todo o conteúdo (útil para reutilizar entre casos).
-    void reset() { store_.clear(); }
+    void reset() {
+        store_.clear();
+        fail_writes_ = false;
+    }
 
 private:
     std::map<std::string, std::string> store_;
+    bool fail_writes_{false};
 };
 
 }  // namespace bids::platform::test_doubles

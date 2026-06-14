@@ -854,91 +854,100 @@ CessGateway::join_signature(std::string_view tcn,
 }
 
 // ---------------------------------------------------------------------------
-// validate_dest_path — anti path-traversal (CWE-22 / S5)  (C6)
+// resolve_dest_path — anti path-traversal (CWE-22 / S5)  (C6 / F8 §10.1)
 // ---------------------------------------------------------------------------
 //
-// MODELO DE DEFESA (ver relatório/DECISÃO; é o que TODO.md/S5 prescrevem:
-// "basename + sanitização + realpath contido no destino"). A assinatura de
-// download_document recebe só o dest_path final (a interface está travada — não
-// dá p/ separar "base confiável" de "nome não-confiável"). VETOR DE AMEAÇA real
-// (fluxo I1): o chamador monta dest_path = <diretório que o app escolheu> /
-// <original_file_name vindo do CESS>. O atacante controla APENAS o basename
-// (original_file_name); ele NÃO cria symlinks arbitrários no FS da vítima (isso
-// já seria execução local, fora do escopo do CWE-22 aqui). Defesa proporcional,
-// em três camadas, fail-secure:
+// MODELO DE DEFESA (F8 — decisão do líder supremo §10.1: "Evoluir a API +
+// defesa no Back"). A API agora separa:
+//   - base_dir: diretório de destino CONFIÁVEL (o I1 resolve/valida 1x — realpath
+//     da pasta escolhida pelo usuário, recusa symlink que escapa). É a ÂNCORA.
+//   - filename: nome NÃO-confiável (deriva do original_file_name vindo do CESS).
+//     O atacante controla APENAS este campo.
 //
-//   (1) basename puro — barra o ataque ANTES de tocar o FS. O último componente
-//       não pode ser vazio, ".", ".." nem conter separador. Neutraliza
+// Separar a âncora confiável do nome não-confiável fecha o gap conhecido da
+// assinatura antiga (symlink no diretório-pai): a contenção agora é NÃO-circular
+// por construção, pois a base é resolvida independentemente do nome. Defesa em
+// três camadas, fail-secure:
+//
+//   (1) filename é BASENAME PURO — barra o ataque ANTES de tocar o FS. Não pode
+//       ser vazio, ".", ".." nem conter "/" ou "\\". Neutraliza
 //       "../../etc/passwd" embutido como original_file_name (defesa PRIMÁRIA).
-//   (2) sem ".." no caminho cru — nenhum componente do dest_path pode ser ".."
-//       (defense-in-depth: um destino legítimo montado por código confiável não
-//       precisa de "..". Pega subida relativa em qualquer posição, inclusive no
-//       caminho de diretório, que a camada 1 sozinha não cobre).
-//   (3) anti-symlink + contenção canônica NÃO-CIRCULAR:
-//       (3a) o destino não pode JÁ existir como symlink — um download grava
-//            arquivo novo; um symlink no basename seria seguido p/ um alvo
-//            arbitrário (inclusive dangling, p/ ataque TOCTOU). Rejeita.
-//       (3b) âncora = weakly_canonical(parent); o alvo é recomposto como
-//            (canon_parent / basename) e re-canonicalizado — sem desviar a
-//            âncora (o pai não passa pelo basename). O alvo canônico deve
-//            descender do pai canônico (lexically_relative não começa com "..").
-//
-// LIMITAÇÃO CONHECIDA (ver relatório/ACHADO): um symlink NO DIRETÓRIO-PAI que
-// aponte p/ fora não é detectável de forma não-circular sem uma base de confiança
-// externa — o que exigiria evoluir a API p/ receber base+nome separadamente
-// (decisão de produto p/ o líder supremo; I1).
+//   (2) base_dir resolve para um DIRETÓRIO REAL — weakly_canonical(base) +
+//       is_directory. Fail-fast: sem onde gravar, recusa ANTES do HTTP (não
+//       baixa PII médica p/ um destino impossível).
+//   (3) anti-symlink no destino + contenção canônica:
+//       (3a) o destino (base_canon / filename) não pode JÁ existir como symlink —
+//            um download grava arquivo novo; um symlink seria seguido p/ um alvo
+//            arbitrário (inclusive dangling — TOCTOU). Rejeita.
+//       (3b) o alvo recomposto (base_canon / filename) é re-canonicalizado e tem
+//            de permanecer DENTRO de base_canon (lexically_relative não começa
+//            com ".." nem é vazio). Pega symlink do filename — e da própria base —
+//            que aponte p/ fora.
 //
 // Em qualquer violação devolve CessError local (status 0) — o chamador NÃO emite
-// HTTP nem grava. NUNCA logamos o path (pode conter PII de nome de paciente);
-// quem loga metadados (tcn/doc_id) é o chamador.
+// HTTP nem grava. NUNCA logamos o path/filename (pode conter PII de nome de
+// paciente); quem loga metadados (tcn/doc_id) é o chamador.
 std::expected<std::filesystem::path, CessError>
-CessGateway::validate_dest_path(std::string_view dest_path) {
+CessGateway::resolve_dest_path(std::string_view base_dir,
+                               std::string_view filename) {
     namespace fs = std::filesystem;
 
-    if (dest_path.empty()) {
+    if (base_dir.empty()) {
         return std::unexpected(
-            local_error("download_document", "caminho de destino vazio"));
+            local_error("download_document", "diretório de destino vazio"));
+    }
+    if (filename.empty()) {
+        return std::unexpected(
+            local_error("download_document", "nome de arquivo de destino vazio"));
     }
 
-    const fs::path requested{dest_path};
-
-    // --- Camada 1: basename puro --------------------------------------------
-    // filename() é o último componente. Rejeita vazio (ex.: termina em '/'), "."
-    // e "..". Um separador não sobrevive a filename() (ele já isola o último
-    // segmento), mas checamos defensivamente que o filename reconstituído não
-    // reintroduz separador (paranoia barata, fail-secure).
-    const fs::path leaf = requested.filename();
-    const std::string leaf_str = leaf.string();
-    if (leaf_str.empty() || leaf_str == "." || leaf_str == "..") {
+    // --- Camada 1: filename é basename puro ---------------------------------
+    // Rejeita ".", ".." e qualquer separador embutido. Não usamos fs::path para
+    // o teste de separador (uma 'path' poderia normalizar e esconder o ataque):
+    // checamos a STRING crua do filename, que é a entrada não-confiável.
+    if (filename == "." || filename == "..") {
         return std::unexpected(local_error(
             "download_document", "nome de arquivo de destino inválido"));
     }
-    if (leaf_str.find('/') != std::string::npos ||
-        leaf_str.find('\\') != std::string::npos) {
+    if (filename.find('/') != std::string_view::npos ||
+        filename.find('\\') != std::string_view::npos) {
         return std::unexpected(local_error(
             "download_document", "nome de arquivo de destino contém separador"));
     }
+    const fs::path leaf{filename};
+    // Defensivo: o filename cru não tem separador, então filename() é ele mesmo;
+    // confirmamos que não há parte de diretório escondida (paranoia barata).
+    if (leaf.filename() != leaf || leaf.has_parent_path()) {
+        return std::unexpected(local_error(
+            "download_document", "nome de arquivo de destino inválido"));
+    }
 
-    // --- Camada 2: sem ".." em nenhum componente do caminho cru -------------
-    for (const auto& comp : requested) {
-        if (comp == "..") {
-            return std::unexpected(local_error(
-                "download_document",
-                "caminho de destino contém componente de subida ('..')"));
-        }
+    // --- Camada 2: base_dir resolve para um diretório real ------------------
+    // weakly_canonical resolve symlinks da parte existente sem lançar (overload
+    // com error_code). A base é a âncora confiável; ainda a canonicalizamos para
+    // que a contenção (3b) seja não-circular e para barrar uma base symlinkada
+    // que aponte p/ fora (defense-in-depth, caso a base venha comprometida).
+    std::error_code ec;
+    const fs::path canon_base = fs::weakly_canonical(fs::path{base_dir}, ec);
+    if (ec || canon_base.empty()) {
+        return std::unexpected(local_error(
+            "download_document",
+            "não foi possível resolver o diretório de destino"));
+    }
+    if (!fs::is_directory(canon_base, ec)) {
+        return std::unexpected(local_error(
+            "download_document", "diretório de destino inexistente"));
     }
 
     // --- Camada 3a: destino não pode ser symlink/diretório pré-existente ----
-    // Um download GRAVA UM ARQUIVO NOVO (ou sobrescreve um regular). symlink_status
-    // NÃO segue o link, então:
-    //   - symlink pré-existente no basename → rejeita (seguiria p/ alvo arbitrário,
-    //     inclusive dangling — ataque TOCTOU; fail-secure);
-    //   - diretório (ou outro não-regular) pré-existente → rejeita cedo (não dá p/
-    //     gravar arquivo ali; evita baixar PII p/ um rename que falharia).
+    // O alvo aparente é base_canon / leaf. symlink_status NÃO segue o link:
+    //   - symlink pré-existente → rejeita (TOCTOU/escape);
+    //   - diretório/outro não-regular pré-existente → rejeita (não dá p/ gravar).
     // Inexistente é o caso normal (vamos criar) e segue adiante.
+    const fs::path apparent_target = canon_base / leaf;
     {
         std::error_code lec;
-        const auto st = fs::symlink_status(requested, lec);
+        const auto st = fs::symlink_status(apparent_target, lec);
         if (!lec && fs::exists(st)) {
             if (fs::is_symlink(st)) {
                 return std::unexpected(local_error(
@@ -953,48 +962,18 @@ CessGateway::validate_dest_path(std::string_view dest_path) {
         }
     }
 
-    // O diretório-pai do destino. Sem pai explícito (ex.: "arquivo.pdf"
-    // relativo), assume o diretório corrente.
-    fs::path parent = requested.parent_path();
-    if (parent.empty()) {
-        parent = fs::path(".");
-    }
-
     // --- Camada 3b: contenção canônica (não-circular) -----------------------
-    // weakly_canonical não exige que o alvo exista (ele ainda vai ser criado),
-    // mas resolve a parte existente — incluindo symlinks. Usa a sobrecarga com
-    // error_code para NUNCA lançar. A âncora é o PAI canônico; o alvo é recomposto
-    // a partir dela com o basename validado e re-canonicalizado, de modo que um
-    // symlink no basename seja resolvido SEM desviar a âncora.
-    std::error_code ec;
-    const fs::path canon_parent = fs::weakly_canonical(parent, ec);
-    if (ec || canon_parent.empty()) {
-        return std::unexpected(local_error(
-            "download_document",
-            "não foi possível resolver o diretório de destino"));
-    }
-
-    // O diretório-pai precisa EXISTIR e ser um diretório — fail-fast na borda:
-    // sem onde gravar, recusamos ANTES do HTTP (não baixamos PII médica p/ um
-    // destino impossível). is_directory segue symlink, mas a camada 3a já barrou
-    // symlink no basename e a camada 2 barrou "..": o pai aqui é um diretório
-    // real do caminho que o app montou.
-    if (!fs::is_directory(canon_parent, ec)) {
-        return std::unexpected(local_error(
-            "download_document", "diretório de destino inexistente"));
-    }
-
-    // Não-const: é o valor de retorno (permite move em vez de cópia ao sair).
-    fs::path canon_target = fs::weakly_canonical(canon_parent / leaf, ec);
+    // Recanonicaliza o alvo: se o leaf for um symlink (camada 3a já barrou
+    // symlink EXISTENTE, mas mantemos a verificação como defesa final) ou se a
+    // base for symlinkada p/ fora, o alvo canônico desviaria. Ele DEVE descender
+    // da base canônica (relação léxica não começa com ".." nem é vazia).
+    fs::path canon_target = fs::weakly_canonical(apparent_target, ec);
     if (ec || canon_target.empty()) {
         return std::unexpected(local_error(
             "download_document",
             "não foi possível resolver o caminho de destino"));
     }
-
-    // O alvo canônico tem de ser descendente do pai canônico: a relação léxica
-    // entre eles não pode "subir" (começar com "..") nem ser vazia.
-    const fs::path rel = canon_target.lexically_relative(canon_parent);
+    const fs::path rel = canon_target.lexically_relative(canon_base);
     if (rel.empty() || *rel.begin() == "..") {
         return std::unexpected(local_error(
             "download_document",
@@ -1118,21 +1097,24 @@ CessGateway::write_file_atomic(const std::filesystem::path& dest,
 }
 
 // ---------------------------------------------------------------------------
-// download_document — GET /file-transfer/<tcn>/<doc_id>  (C6)
+// download_document — GET /file-transfer/<tcn>/<doc_id>  (C6 / F8 §10.1)
 // ---------------------------------------------------------------------------
 //
-// Baixa o documento assinado e grava em dest_path. Ordem deliberada:
-//   1) valida dest_path (anti path-traversal) ANTES de qualquer HTTP — um
-//      destino inseguro recusa sem gastar conexão nem tocar a rede (fail-fast);
+// Baixa o documento assinado e grava em base_dir/filename. Ordem deliberada:
+//   1) resolve/valida (base_dir confiável + filename não-confiável) anti
+//      path-traversal ANTES de qualquer HTTP — um destino inseguro recusa sem
+//      gastar conexão nem tocar a rede (fail-fast);
 //   2) GET /file-transfer/<tcn>/<doc_id> (tolera toda a família 2xx);
 //   3) grava os bytes do body de forma ATÔMICA (temp + rename, 0600).
-// Retorna void: o efeito é o arquivo gravado. ADR-006: NUNCA loga conteúdo nem o
-// path (PII de nome de paciente) — só metadados de contrato (tcn/doc_id/tamanho).
+// Retorna void: o efeito é o arquivo gravado. ADR-006: NUNCA loga conteúdo, path
+// nem filename (PII de nome de paciente) — só metadados de contrato (tcn/doc_id/
+// tamanho).
 std::expected<void, CessError>
 CessGateway::download_document(std::string_view tcn, int doc_id,
-                               std::string_view dest_path) {
+                               std::string_view base_dir,
+                               std::string_view filename) {
     // --- 1) Validação de borda anti path-traversal (ANTES de qualquer HTTP) --
-    auto safe_dest = validate_dest_path(dest_path);
+    auto safe_dest = resolve_dest_path(base_dir, filename);
     if (!safe_dest) {
         if (logger_) logger_->error(safe_dest.error().message);
         return std::unexpected(std::move(safe_dest).error());

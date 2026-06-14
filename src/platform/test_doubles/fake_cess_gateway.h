@@ -10,7 +10,9 @@
 // join_signature recebe JoinSignatureRequest move-only; o fake aceita-o por
 // valor e o descarta (apenas conta a chamada e retorna o valor configurado).
 
+#include <deque>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,6 +62,25 @@ public:
         get_transaction_response_.reset();
     }
 
+    // Sequência de respostas para get_transaction (polling — F6). Cada chamada
+    // consome o próximo item da fila; esgotada a fila, cai no comportamento
+    // single (get_transaction_response_/error_). Permite simular PENDING→…→pronto
+    // e erros transitórios intercalados sem variar estado global a cada chamada.
+    void push_get_transaction_response(TransactionStatus r) {
+        get_transaction_queue_.push_back(QueuedStatus{std::move(r), std::nullopt});
+    }
+    void push_get_transaction_error(CessError e) {
+        get_transaction_queue_.push_back(QueuedStatus{std::nullopt, std::move(e)});
+    }
+
+    // Hook chamado no INÍCIO de cada get_transaction, recebendo o nº da chamada
+    // (1-based). Permite ao teste simular eventos concorrentes de forma
+    // determinística — ex.: pedir stop após a 1a tentativa de polling (F6) para
+    // exercitar a checagem de cancelamento ENTRE tentativas.
+    void set_get_transaction_hook(std::function<void(int)> hook) {
+        get_transaction_hook_ = std::move(hook);
+    }
+
     void set_join_signature_response(TransactionStatus r) {
         join_signature_response_ = std::move(r);
         join_signature_error_.reset();
@@ -67,6 +88,17 @@ public:
     void set_join_signature_error(CessError e) {
         join_signature_error_ = std::move(e);
         join_signature_response_.reset();
+    }
+
+    // Sequência de respostas para join_signature (guard de idempotência — F7).
+    // Mesma estratégia da fila de get_transaction: cada chamada consome o próximo
+    // item; esgotada, cai no comportamento single. Permite simular join transiente
+    // → re-join após o guard.
+    void push_join_signature_response(TransactionStatus r) {
+        join_signature_queue_.push_back(QueuedStatus{std::move(r), std::nullopt});
+    }
+    void push_join_signature_error(CessError e) {
+        join_signature_queue_.push_back(QueuedStatus{std::nullopt, std::move(e)});
     }
 
     // download_document retorna void; configura sucesso (padrão) ou erro.
@@ -102,6 +134,14 @@ public:
     [[nodiscard]] int download_document_call_count() const noexcept {
         return download_document_calls_;
     }
+    // Base/filename do último download (p/ o teste do I1 verificar que a API
+    // evoluída recebeu base confiável + filename do CESS — F8).
+    [[nodiscard]] const std::string& last_download_base_dir() const noexcept {
+        return last_base_dir_;
+    }
+    [[nodiscard]] const std::string& last_download_filename() const noexcept {
+        return last_filename_;
+    }
     [[nodiscard]] int revoke_session_call_count() const noexcept {
         return revoke_session_calls_;
     }
@@ -114,9 +154,14 @@ public:
         upload_document_error_.reset();
         get_transaction_response_.reset();
         get_transaction_error_.reset();
+        get_transaction_queue_.clear();
+        get_transaction_hook_ = nullptr;
         join_signature_response_.reset();
         join_signature_error_.reset();
+        join_signature_queue_.clear();
         download_document_error_.reset();
+        last_base_dir_.clear();
+        last_filename_.clear();
         revoke_session_error_.reset();
         create_transaction_calls_  = 0;
         upload_document_calls_     = 0;
@@ -159,6 +204,18 @@ public:
     [[nodiscard]] std::expected<TransactionStatus, CessError>
     get_transaction(std::string_view /*tcn*/) override {
         ++get_transaction_calls_;
+        if (get_transaction_hook_) {
+            get_transaction_hook_(get_transaction_calls_);
+        }
+        // Fila (polling) tem prioridade: consome o próximo item programado.
+        if (!get_transaction_queue_.empty()) {
+            QueuedStatus q = std::move(get_transaction_queue_.front());
+            get_transaction_queue_.pop_front();
+            if (q.error) {
+                return std::unexpected(*q.error);
+            }
+            return *q.status;
+        }
         if (get_transaction_error_) {
             return std::unexpected(*get_transaction_error_);
         }
@@ -173,6 +230,14 @@ public:
     join_signature(std::string_view /*tcn*/,
                    const JoinSignatureRequest& /*request*/) override {
         ++join_signature_calls_;
+        if (!join_signature_queue_.empty()) {
+            QueuedStatus q = std::move(join_signature_queue_.front());
+            join_signature_queue_.pop_front();
+            if (q.error) {
+                return std::unexpected(*q.error);
+            }
+            return *q.status;
+        }
         if (join_signature_error_) {
             return std::unexpected(*join_signature_error_);
         }
@@ -186,8 +251,11 @@ public:
     [[nodiscard]] std::expected<void, CessError>
     download_document(std::string_view /*tcn*/,
                       int /*doc_id*/,
-                      std::string_view /*dest_path*/) override {
+                      std::string_view base_dir,
+                      std::string_view filename) override {
         ++download_document_calls_;
+        last_base_dir_ = std::string(base_dir);   // p/ o teste verificar o destino
+        last_filename_ = std::string(filename);
         if (download_document_error_) {
             return std::unexpected(*download_document_error_);
         }
@@ -204,15 +272,26 @@ public:
     }
 
 private:
+    // Item da fila de polling de get_transaction: ou um status, ou um erro.
+    struct QueuedStatus {
+        std::optional<TransactionStatus> status;
+        std::optional<CessError>         error;
+    };
+
     std::optional<CreateTransactionResponse> create_transaction_response_;
     std::optional<CessError>                 create_transaction_error_;
     std::optional<UploadResult>              upload_document_response_;
     std::optional<CessError>                 upload_document_error_;
     std::optional<TransactionStatus>         get_transaction_response_;
     std::optional<CessError>                 get_transaction_error_;
+    std::deque<QueuedStatus>                 get_transaction_queue_;
+    std::function<void(int)>                 get_transaction_hook_;
     std::optional<TransactionStatus>         join_signature_response_;
     std::optional<CessError>                 join_signature_error_;
+    std::deque<QueuedStatus>                 join_signature_queue_;
     std::optional<CessError>                 download_document_error_;
+    std::string                              last_base_dir_;
+    std::string                              last_filename_;
     std::optional<CessError>                 revoke_session_error_;
 
     int create_transaction_calls_ {0};

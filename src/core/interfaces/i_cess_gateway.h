@@ -182,13 +182,25 @@ public:
     [[nodiscard]] virtual std::expected<TransactionStatus, CessError>
     join_signature(std::string_view tcn, const JoinSignatureRequest& request) = 0;
 
-    // GET /file-transfer/<tcn>/<doc_id>. Baixa o arquivo assinado e salva em
-    // dest_path. A implementação aplica anti path-traversal na borda (C6/S5).
+    // GET /file-transfer/<tcn>/<doc_id>. Baixa o arquivo assinado e o grava em
+    // base_dir/filename.
+    //
+    // F8 (decisão do líder supremo, §10.1 do design doc i1-orquestrador):
+    //   - base_dir: diretório de destino CONFIÁVEL. O chamador (I1) o resolve e
+    //     valida UMA vez (realpath, recusa symlink que escapa) — defense-in-depth.
+    //   - filename: nome do arquivo NÃO-confiável (deriva do original_file_name
+    //     vindo do CESS). A implementação valida que é um BASENAME PURO (sem "/",
+    //     "\\", "..", vazio) e o ANCORA dentro de base_dir, com contenção canônica
+    //     fail-secure (CWE-22/S5). Caminho inseguro recusa SEM HTTP e SEM gravar.
+    //
+    // Separar base confiável de nome não-confiável fecha o gap do symlink no
+    // diretório-pai (que a assinatura antiga, só com dest_path, não cobria).
     // Retorna void: o efeito é o arquivo gravado.
     [[nodiscard]] virtual std::expected<void, CessError>
     download_document(std::string_view tcn,
                       int doc_id,
-                      std::string_view dest_path) = 0;
+                      std::string_view base_dir,
+                      std::string_view filename) = 0;
 
     // POST /revoke. Revoga a sessão (logout). access_token por const&.
     [[nodiscard]] virtual std::expected<void, CessError>

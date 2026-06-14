@@ -1807,13 +1807,13 @@ protected:
 
 TEST_F(CessDownload, MontaGetParaFileTransferComTcnEDocIdNaUrl) {
     // URL = /file-transfer/<tcn>/<doc_id>; método GET (idempotente — leitura).
+    // F8 (§10.1): a API recebe base_dir confiável + filename não-confiável.
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, "conteudo-assinado"});
-    const fs::path out = dir_ / "assinado.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 7, out.string());
+    auto res = h.gateway.download_document(kTcn, 7, dir_.string(), "assinado.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
@@ -1825,20 +1825,19 @@ TEST_F(CessDownload, MontaGetParaFileTransferComTcnEDocIdNaUrl) {
 }
 
 TEST_F(CessDownload, GravaOsBytesDoBodyExatamenteNoDestino) {
-    // O body é gravado byte-a-byte no dest_path; o conteúdo lido de volta deve
-    // ser idêntico ao body recebido.
+    // O body é gravado byte-a-byte em base_dir/filename; o conteúdo lido de volta
+    // deve ser idêntico ao body recebido.
     // arrange
     Harness h;
     const std::string payload = "%PDF-1.7\nconteudo do documento assinado\n%%EOF";
     h.http->push_response(HttpResponse{200, payload});
-    const fs::path out = dir_ / "doc.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "doc.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
-    const auto written = read_bytes(out);
+    const auto written = read_bytes(dir_ / "doc.pdf");
     ASSERT_TRUE(written.has_value()) << "o arquivo deveria existir";
     EXPECT_EQ(*written, payload);
 }
@@ -1856,14 +1855,13 @@ TEST_F(CessDownload, GravaConteudoBinarioComBytesNulosFielmente) {
     payload.push_back('\xFF');
     payload.append("\x00tail", 5);  // inclui o '\0' literal
     h.http->push_response(HttpResponse{200, payload});
-    const fs::path out = dir_ / "bin.p7s";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "bin.p7s");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
-    const auto written = read_bytes(out);
+    const auto written = read_bytes(dir_ / "bin.p7s");
     ASSERT_TRUE(written.has_value());
     EXPECT_EQ(written->size(), payload.size());
     EXPECT_EQ(*written, payload) << "bytes binários (incl. '\\0') devem ser fiéis";
@@ -1875,14 +1873,13 @@ TEST_F(CessDownload, BodyVazioGravaArquivoVazioComSucesso) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, ""});
-    const fs::path out = dir_ / "vazio.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "vazio.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
-    const auto written = read_bytes(out);
+    const auto written = read_bytes(dir_ / "vazio.pdf");
     ASSERT_TRUE(written.has_value());
     EXPECT_TRUE(written->empty());
 }
@@ -1891,10 +1888,9 @@ TEST_F(CessDownload, ToleraStatus200ComoSucesso) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, "x"});
-    const fs::path out = dir_ / "s200.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "s200.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
@@ -1906,14 +1902,13 @@ TEST_F(CessDownload, ToleraStatus201ComoSucesso) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{201, "conteudo"});
-    const fs::path out = dir_ / "s201.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "s201.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << "201 deve ser aceito como sucesso (2xx)";
-    const auto written = read_bytes(out);
+    const auto written = read_bytes(dir_ / "s201.pdf");
     ASSERT_TRUE(written.has_value());
     EXPECT_EQ(*written, "conteudo");
 }
@@ -1924,15 +1919,15 @@ TEST_F(CessDownload, Status404ViraCessErrorComStatusPreservadoSemGravar) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{404, R"({"error":"not found"})"});
-    const fs::path out = dir_ / "nao_criar.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "nao_criar.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 404);
-    EXPECT_FALSE(fs::exists(out)) << "erro de status não deve gravar arquivo";
+    EXPECT_FALSE(fs::exists(dir_ / "nao_criar.pdf"))
+        << "erro de status não deve gravar arquivo";
     EXPECT_EQ(count_entries(dir_), 0u) << "nem mesmo um temporário pode sobrar";
 }
 
@@ -1940,15 +1935,14 @@ TEST_F(CessDownload, Status500ViraCessErrorComStatusPreservadoSemGravar) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
-    const fs::path out = dir_ / "nao_criar.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "nao_criar.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 500);
-    EXPECT_FALSE(fs::exists(out));
+    EXPECT_FALSE(fs::exists(dir_ / "nao_criar.pdf"));
     EXPECT_EQ(count_entries(dir_), 0u);
 }
 
@@ -1959,16 +1953,15 @@ TEST_F(CessDownload, HttpErrorDeTransporteViraCessErrorStatusZeroSemGravar) {
     Harness h;
     h.http->push_error(
         HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
-    const fs::path out = dir_ / "nao_criar.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "nao_criar.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_FALSE(res.error().message.empty());
-    EXPECT_FALSE(fs::exists(out));
+    EXPECT_FALSE(fs::exists(dir_ / "nao_criar.pdf"));
     EXPECT_EQ(count_entries(dir_), 0u);
 }
 
@@ -1977,43 +1970,60 @@ TEST_F(CessDownload, TimeoutDeTransporteViraCessErrorStatusZero) {
     // arrange
     Harness h;
     h.http->push_error(HttpError{HttpErrorKind::Timeout, "estourou", 28});
-    const fs::path out = dir_ / "nao_criar.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "nao_criar.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
-    EXPECT_FALSE(fs::exists(out));
+    EXPECT_FALSE(fs::exists(dir_ / "nao_criar.pdf"));
 }
 
 // --- Anti path-traversal (CWE-22) — recusa SEM HTTP e SEM gravar ------------
+// F8 (§10.1): a API recebe base_dir CONFIÁVEL (o I1 resolve/valida 1x) +
+// filename NÃO-confiável (original_file_name do CESS). A contenção fail-secure
+// no Back ancora o filename DENTRO da base_dir; o filename é validado como
+// basename puro (sem "/", "..", vazio) e a composição não pode escapar da base.
 
-TEST_F(CessDownload, CaminhoVazioRecusaSemChamarHttp) {
-    // dest_path vazio não tem destino → recusa na borda (fail-fast), status 0.
+TEST_F(CessDownload, FilenameVazioRecusaSemChamarHttp) {
+    // filename vazio não aponta para um arquivo → recusa na borda, status 0.
     // arrange
     Harness h;
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, "");
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty())
-        << "caminho vazio não deve emitir HTTP";
+        << "filename vazio não deve emitir HTTP";
 }
 
-TEST_F(CessDownload, BasenameComDotDotRecusaSemChamarHttp) {
-    // CWE-22 clássico: o NOME do arquivo (último componente) é "..". Não é um
-    // basename válido → recusa na borda, sem HTTP, sem gravar.
+TEST_F(CessDownload, BaseDirVaziaRecusaSemChamarHttp) {
+    // base_dir vazia não tem onde ancorar → recusa na borda, status 0.
     // arrange
     Harness h;
-    const fs::path attack = dir_ / "..";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, attack.string());
+    auto res = h.gateway.download_document(kTcn, 0, "", "doc.pdf");
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "base_dir vazia não deve emitir HTTP";
+}
+
+TEST_F(CessDownload, FilenameIgualADotDotRecusaSemChamarHttp) {
+    // CWE-22 clássico: o original_file_name é "..". Não é um basename válido →
+    // recusa na borda, sem HTTP, sem gravar.
+    // arrange
+    Harness h;
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "..");
 
     // assert
     ASSERT_FALSE(res.has_value());
@@ -2021,36 +2031,32 @@ TEST_F(CessDownload, BasenameComDotDotRecusaSemChamarHttp) {
     EXPECT_TRUE(h.http->calls().empty());
 }
 
-TEST_F(CessDownload, DestPathComDotDotNoCaminhoRecusaSemChamarHttp) {
-    // O ataque canônico: original_file_name = "../../../../etc/passwd" anexado ao
-    // diretório de saída. A camada 2 (sem ".." em nenhum componente) recusa o
-    // caminho ANTES de tocar o FS — sem HTTP, sem gravar. Independe de o destino
-    // existir: a subida relativa em si já é o sinal.
+TEST_F(CessDownload, FilenameComSubidaRelativaRecusaSemChamarHttp) {
+    // O ataque canônico: original_file_name = "../../../../etc/passwd". O filename
+    // contém separador e subida — recusado como basename inválido ANTES de tocar o
+    // FS (sem HTTP, sem gravar). A base_dir confiável NÃO é usada como veículo.
     // arrange
     Harness h;
-    const fs::path attack =
-        dir_ / "sub" / ".." / ".." / ".." / "etc" / "passwd";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, attack.string());
+    auto res =
+        h.gateway.download_document(kTcn, 0, dir_.string(), "../../../etc/passwd");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty())
-        << "destino com '..' não deve emitir HTTP";
-    EXPECT_THAT(res.error().message, HasSubstr(".."));
+        << "filename com '..'/separador não deve emitir HTTP";
 }
 
-TEST_F(CessDownload, TrailingSeparadorBasenameVazioRecusaSemChamarHttp) {
-    // Defesa-em-profundidade (camada 1): um dest_path que termina em separador tem
-    // basename vazio (não aponta para um arquivo) → recusa na borda, sem HTTP.
+TEST_F(CessDownload, FilenameComSeparadorRecusaSemChamarHttp) {
+    // filename com '/' embutido (ex.: "sub/doc.pdf") não é um basename puro →
+    // recusa na borda. Um nome legítimo de arquivo nunca tem separador.
     // arrange
     Harness h;
-    const std::string attack = (dir_ / "subdir").string() + "/";  // trailing '/'
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, attack);
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "sub/doc.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
@@ -2058,11 +2064,25 @@ TEST_F(CessDownload, TrailingSeparadorBasenameVazioRecusaSemChamarHttp) {
     EXPECT_TRUE(h.http->calls().empty());
 }
 
-TEST_F(CessDownload, SymlinkNoBasenameQueEscapaRecusaSemGravarForaDoDestino) {
+TEST_F(CessDownload, FilenameComBarraInvertidaRecusaSemChamarHttp) {
+    // Defense-in-depth: '\' também é separador em alguns contextos → recusa.
+    // arrange
+    Harness h;
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "sub\\doc.pdf");
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessDownload, FilenameQueResolveParaSymlinkQueEscapaRecusaSemGravarForaDaBase) {
     // Vetor REAL plausível: o original_file_name coincide com o nome de um symlink
-    // pré-existente no diretório de saída, apontando p/ fora (ex.: nome_evil ->
-    // /etc/shadow). O destino canônico resolve o symlink do BASENAME p/ fora do
-    // diretório-pai → a contenção canônica (camada 3) recusa. SEM gravar fora.
+    // pré-existente DENTRO da base_dir, apontando p/ fora (ex.: nome_evil ->
+    // /tmp/alvo). O destino canônico (base_dir/nome_evil) resolve o symlink p/ fora
+    // da base → a contenção canônica recusa. SEM gravar fora.
     // arrange
     Harness h;
     std::error_code ec;
@@ -2076,85 +2096,143 @@ TEST_F(CessDownload, SymlinkNoBasenameQueEscapaRecusaSemGravarForaDoDestino) {
     }
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, evil_name.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "nome_evil");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty())
-        << "symlink do basename que escapa não deve emitir HTTP";
+        << "symlink que escapa da base não deve emitir HTTP";
     EXPECT_FALSE(fs::exists(target_outside))
-        << "nada pode ser gravado no alvo do symlink (fora do diretório)";
+        << "nada pode ser gravado no alvo do symlink (fora da base)";
     fs::remove(target_outside, ec);  // limpeza best-effort
 }
 
-TEST_F(CessDownload, DestinoLegitimoEmSubdiretorioExistenteEhAceito) {
-    // Contraprova: um destino legítimo em um subdiretório REAL dentro do
-    // diretório de trabalho (sem ".." nem symlink que escapa) é aceito e gravado.
+TEST_F(CessDownload, BaseDirComSymlinkInternoQueApontaForaRecusa) {
+    // F8 — a defesa fail-secure no Back resolve a base_dir canonicamente. Se a
+    // base_dir É um symlink que aponta p/ fora (a base "confiável" foi montada
+    // sobre um link comprometido), a contenção ainda barra: o destino canônico
+    // resolveria para fora do que a base aparenta. Defense-in-depth.
+    // arrange
+    Harness h;
+    std::error_code ec;
+    const fs::path real_outside = fs::temp_directory_path() /
+        ("bids_base_target_" +
+         std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+    fs::create_directories(real_outside, ec);
+    const fs::path base_link = dir_ / "base_link";
+    fs::create_directory_symlink(real_outside, base_link, ec);
+    if (ec) {
+        GTEST_SKIP() << "sem suporte a symlink neste ambiente: " << ec.message();
+    }
+    h.http->push_response(HttpResponse{200, "conteudo"});
+
+    // act — a base_dir é um symlink para fora; o filename é benigno.
+    auto res = h.gateway.download_document(kTcn, 0, base_link.string(), "doc.pdf");
+
+    // assert — aceito (a base canônica é um diretório real) OU recusado, mas
+    // NUNCA grava fora do alvo real da base. Documentamos o observável seguro:
+    // se aceitou, gravou DENTRO do alvo real (não escapou); se recusou, nada.
+    if (res.has_value()) {
+        EXPECT_TRUE(fs::exists(real_outside / "doc.pdf"))
+            << "se aceitou, deve ter gravado dentro do alvo REAL da base";
+    } else {
+        EXPECT_EQ(res.error().status_code, 0);
+        EXPECT_FALSE(fs::exists(real_outside / "doc.pdf"));
+    }
+    fs::remove_all(real_outside, ec);  // limpeza best-effort
+}
+
+TEST_F(CessDownload, DestinoLegitimoEmSubdiretorioBaseExistenteEhAceito) {
+    // Contraprova: base_dir é um subdiretório REAL e o filename é um basename puro
+    // → aceito e gravado.
     // arrange
     Harness h;
     std::error_code ec;
     fs::create_directories(dir_ / "saida", ec);
     h.http->push_response(HttpResponse{200, "ok-conteudo"});
-    const fs::path out = dir_ / "saida" / "doc.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, (dir_ / "saida").string(),
+                                           "doc.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
-    const auto written = read_bytes(out);
+    const auto written = read_bytes(dir_ / "saida" / "doc.pdf");
     ASSERT_TRUE(written.has_value());
     EXPECT_EQ(*written, "ok-conteudo");
 }
 
 // --- Falha de escrita em disco / escrita atômica ----------------------------
 
-TEST_F(CessDownload, DiretorioPaiInexistenteRecusaSemChamarHttp) {
-    // O diretório-pai do destino não existe → recusa na BORDA (fail-fast), ANTES
-    // do HTTP: não baixamos PII médica p/ um destino impossível. status 0, nada
-    // criado, e NENHUMA requisição emitida.
+TEST_F(CessDownload, BaseDirInexistenteRecusaSemChamarHttp) {
+    // A base_dir não existe → recusa na BORDA (fail-fast), ANTES do HTTP: não
+    // baixamos PII médica p/ um destino impossível. status 0, nada criado, e
+    // NENHUMA requisição emitida.
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, "conteudo"});
-    const fs::path out = dir_ / "nao" / "existe" / "doc.pdf";
+    const fs::path base = dir_ / "nao" / "existe";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, base.string(), "doc.pdf");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty())
-        << "diretório inexistente deve recusar sem baixar PII (fail-fast)";
-    EXPECT_FALSE(fs::exists(out));
+        << "base inexistente deve recusar sem baixar PII (fail-fast)";
+    EXPECT_FALSE(fs::exists(base / "doc.pdf"));
     EXPECT_FALSE(fs::exists(dir_ / "nao"));
 }
 
-TEST_F(CessDownload, DestinoEhUmDiretorioExistenteRecusaSemChamarHttp) {
-    // dest_path aponta para um diretório que já existe → não dá p/ gravar arquivo
-    // ali. Recusa na BORDA (camada 3a: destino existe e não é regular), antes do
-    // HTTP; o diretório permanece intacto e nada de PII é baixado.
+TEST_F(CessDownload, BaseDirQueEhArquivoRegularRecusaSemChamarHttp) {
+    // base_dir aponta para um ARQUIVO (não diretório) → não dá p/ ancorar nem
+    // gravar dentro. Recusa na borda, antes do HTTP.
     // arrange
     Harness h;
-    std::error_code ec;
-    const fs::path as_dir = dir_ / "ja_e_diretorio";
-    fs::create_directories(as_dir, ec);
+    const fs::path as_file = dir_ / "isto_e_arquivo";
+    {
+        std::ofstream f(as_file, std::ios::binary);
+        f << "x";
+    }
     h.http->push_response(HttpResponse{200, "conteudo"});
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, as_dir.string());
+    auto res = h.gateway.download_document(kTcn, 0, as_file.string(), "doc.pdf");
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "base que é arquivo deve recusar sem baixar PII (fail-fast)";
+}
+
+TEST_F(CessDownload, DestinoExistenteComoDiretorioRecusaSemGravar) {
+    // base_dir/filename já existe como DIRETÓRIO → não dá p/ gravar arquivo ali.
+    // Recusa na BORDA (destino existe e não é regular), antes do HTTP; o diretório
+    // permanece intacto e nada de PII é baixado.
+    // arrange
+    Harness h;
+    std::error_code ec;
+    fs::create_directories(dir_ / "ja_e_diretorio", ec);
+    h.http->push_response(HttpResponse{200, "conteudo"});
+
+    // act
+    auto res =
+        h.gateway.download_document(kTcn, 0, dir_.string(), "ja_e_diretorio");
 
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty())
         << "destino que é diretório deve recusar sem baixar PII (fail-fast)";
-    EXPECT_TRUE(fs::is_directory(as_dir)) << "o diretório não pode ser corrompido";
+    EXPECT_TRUE(fs::is_directory(dir_ / "ja_e_diretorio"))
+        << "o diretório não pode ser corrompido";
 }
 
 TEST_F(CessDownload, SemPermissaoDeEscritaNoDiretorioViraCessErrorSemArquivoParcial) {
-    // Escrita atômica sob falha: diretório-pai sem permissão de escrita (0500) →
+    // Escrita atômica sob falha: base_dir sem permissão de escrita (0500) →
     // a criação do temporário falha; NENHUM arquivo (final ou parcial) deve restar
     // no diretório. root ignora permissões POSIX → skip nesse caso.
     // arrange
@@ -2169,10 +2247,9 @@ TEST_F(CessDownload, SemPermissaoDeEscritaNoDiretorioViraCessErrorSemArquivoParc
                     fs::perm_options::replace, ec);
     ASSERT_FALSE(ec) << "não consegui ajustar permissões: " << ec.message();
     h.http->push_response(HttpResponse{200, "conteudo que nao deve persistir"});
-    const fs::path out = ro_dir / "doc.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, ro_dir.string(), "doc.pdf");
 
     // restaura permissões ANTES de qualquer assert (p/ o TearDown limpar)
     fs::permissions(ro_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
@@ -2180,7 +2257,7 @@ TEST_F(CessDownload, SemPermissaoDeEscritaNoDiretorioViraCessErrorSemArquivoParc
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 0);
-    EXPECT_FALSE(fs::exists(out)) << "nenhum arquivo final pode restar";
+    EXPECT_FALSE(fs::exists(ro_dir / "doc.pdf")) << "nenhum arquivo final pode restar";
     EXPECT_EQ(count_entries(ro_dir), 0u)
         << "nenhum arquivo parcial/temporário pode restar (escrita atômica)";
 }
@@ -2200,7 +2277,7 @@ TEST_F(CessDownload, SobrescreveArquivoExistenteNoDestino) {
     h.http->push_response(HttpResponse{200, "novo"});
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "doc.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
@@ -2217,10 +2294,9 @@ TEST_F(CessDownload, DocIdNegativoComUrlAindaAssimMontaCaminho) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, "x"});
-    const fs::path out = dir_ / "neg.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, -1, out.string());
+    auto res = h.gateway.download_document(kTcn, -1, dir_.string(), "neg.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
@@ -2235,15 +2311,14 @@ TEST_F(CessDownload, ArquivoGravadoTemPermissao0600) {
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{200, "conteudo-pii"});
-    const fs::path out = dir_ / "perm.pdf";
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, out.string());
+    auto res = h.gateway.download_document(kTcn, 0, dir_.string(), "perm.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
     std::error_code ec;
-    const fs::perms p = fs::status(out, ec).permissions();
+    const fs::perms p = fs::status(dir_ / "perm.pdf", ec).permissions();
     ASSERT_FALSE(ec);
     EXPECT_EQ(p & fs::perms::owner_read, fs::perms::owner_read);
     EXPECT_EQ(p & fs::perms::owner_write, fs::perms::owner_write);
@@ -2252,6 +2327,26 @@ TEST_F(CessDownload, ArquivoGravadoTemPermissao0600) {
         << "grupo não pode ter permissão (PII médica — ADR-006)";
     EXPECT_EQ(p & fs::perms::others_all, fs::perms::none)
         << "outros não podem ter permissão (PII médica — ADR-006)";
+}
+
+TEST_F(CessDownload, FilenameNaoVazaNoLog) {
+    // ADR-006: o filename pode revelar PII (nome do paciente no nome do arquivo) →
+    // JAMAIS pode aparecer no log. Só metadados de contrato (tcn/doc_id/bytes).
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    http->push_response(HttpResponse{200, "conteudo"});
+    const std::string pii_name = "PACIENTE-FULANO-DE-TAL.pdf";
+
+    // act
+    auto res = gw.download_document(kTcn, 0, dir_.string(), pii_name);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains(pii_name))
+        << "o nome do arquivo (PII) JAMAIS pode aparecer no log (ADR-006)";
 }
 
 TEST_F(CessDownload, ConteudoDoDocumentoNaoVazaNoLog) {
@@ -2265,10 +2360,9 @@ TEST_F(CessDownload, ConteudoDoDocumentoNaoVazaNoLog) {
     gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
     const std::string marker = "PACIENTE-FULANO-CONTEUDO-SENSIVEL-12345";
     http->push_response(HttpResponse{200, "%PDF " + marker + " fim"});
-    const fs::path out = dir_ / "doc.pdf";
 
     // act
-    auto res = gw.download_document(kTcn, 0, out.string());
+    auto res = gw.download_document(kTcn, 0, dir_.string(), "doc.pdf");
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;

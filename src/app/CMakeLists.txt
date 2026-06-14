@@ -17,9 +17,11 @@
 #   sign_flow_events.h     — ProgressEvent (sem segredo) + SignFlowResult.
 #   i_sign_orchestrator.h  — porta ISignOrchestrator + OrchestratorConfig.
 #   sign_orchestrator.h    — implementação concreta da SAGA.
+#   sign_flow_runner.h     — worker thread + stop_source RAII (F10/ADR-004).
 
 add_library(bird_id_signer_app STATIC
     sign_orchestrator.cpp
+    sign_flow_runner.cpp
 )
 
 target_include_directories(bird_id_signer_app PUBLIC
