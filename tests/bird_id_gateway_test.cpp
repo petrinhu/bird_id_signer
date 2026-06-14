@@ -28,6 +28,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include "core/interfaces/i_bird_id_gateway.h"
+#include "platform/logger.h"
 #include "platform/test_doubles/fake_http_client.h"
 #include "platform/test_doubles/fake_secret_store.h"
 #include "shared/secure_string.h"
@@ -48,12 +51,38 @@ using bids::core::PwdAuthorizeRequest;
 using bids::core::SignHashRequest;
 using bids::core::StartPushRequest;
 using bids::platform::BirdIdGateway;
+using bids::platform::ILogger;
+using bids::platform::LogLevel;
 using bids::platform::test_doubles::FakeHttpClient;
 using bids::platform::test_doubles::FakeSecretStore;
 using bids::shared::SecureString;
 using ::testing::HasSubstr;
 
 constexpr char kBaseUrl[] = "https://api.birdid.com.br";
+
+// Logger de captura (test double de ILogger). Acumula as mensagens JÁ
+// sanitizadas (o gateway chama Redactor::sanitize antes de logar) para asserir
+// que um segredo — como a raw_signature — NÃO aparece em NENHUMA linha (ADR-006).
+// Não persiste nada; só guarda em memória.
+class CapturingLogger : public ILogger {
+public:
+    void log(LogLevel /*level*/, std::string_view msg) override {
+        messages_.emplace_back(msg);
+    }
+
+    // true se ALGUMA mensagem logada contém `needle` como substring.
+    [[nodiscard]] bool contains(std::string_view needle) const {
+        for (const auto& m : messages_) {
+            if (m.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::vector<std::string> messages_;
+};
 
 // Resposta 200 mínima e válida de pwd_authorize (mesmo formato da fixture e do
 // CLAUDE.md). access_token é pseudo (Allowlist 4 gitleaks).
@@ -348,6 +377,263 @@ TEST(BirdIdSignHash, ArraySignaturesVazioViraApiError) {
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 200);
+}
+
+// --- C4 cobertura retroativa (impl inalterada — só testes) -----------------
+// O sign_hash (C4) já estava implementado e correto, mas só tinha 2 testes.
+// Os casos abaixo fecham a cobertura: o SecureString retornado, a tolerância
+// 2xx, todos os ramos de erro (status HTTP, transporte, corpo malformado) e —
+// crítico (ADR-006) — o não-vazamento da raw_signature no log.
+
+// Constrói um SignHashRequest válido (move-only) com pseudo-credenciais.
+SignHashRequest make_sign_hash_request() {
+    SignHashRequest req;
+    req.access_token = SecureString{std::string_view{"pseudo-session-token"}};
+    req.certificate_alias = "CERT:123";
+    req.hash = "aabbccdd11223344";
+    return req;
+}
+
+TEST(BirdIdSignHash, RawSignatureRetornadaNoSecureStringComOValorCerto) {
+    // O objetivo de C4: a raw_signature (segredo) chega no SecureString do
+    // SignHashResponse com EXATAMENTE o valor de signatures[0].raw_signature.
+    // O pseudo-valor é base64 puro (não-hex40, não-JWT): não é mascarado por
+    // acaso, então o que sai do view() é fielmente o que veio no corpo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200,
+        R"({"certificate_alias":"CERT:123","signatures":)"
+        R"([{"id":"doc-1","raw_signature":"cHNldWRvUmF3U2lnQmFzZTY0"}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->raw_signature.view(), "cHNldWRvUmF3U2lnQmFzZTY0");
+    EXPECT_FALSE(res->raw_signature.empty());
+    EXPECT_EQ(res->raw_signature.size(),
+              std::string_view{"cHNldWRvUmF3U2lnQmFzZTY0"}.size());
+}
+
+TEST(BirdIdSignHash, CertificateAliasEcoadoDaRespostaSobrescreveODoRequest) {
+    // certificate_alias é opcional na resposta; quando presente, é o ecoado pelo
+    // Bird-ID que prevalece (pode normalizar o alias). Aqui o request manda
+    // "CERT:123" e a resposta ecoa um alias diferente.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200,
+        R"({"certificate_alias":"CERTIFICADO TESTE 1:12345678900","signatures":)"
+        R"([{"id":"doc-1","raw_signature":"QQ=="}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->certificate_alias, "CERTIFICADO TESTE 1:12345678900");
+}
+
+TEST(BirdIdSignHash, CertificateAliasAusenteUsaODoRequestComoFallback) {
+    // Sem certificate_alias na resposta, usa-se o do request (fallback).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200, R"({"signatures":[{"id":"doc-1","raw_signature":"QQ=="}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->certificate_alias, "CERT:123");  // o do request
+}
+
+TEST(BirdIdSignHash, ToleraStatus201ComoSucessoFamilia2xx) {
+    // is_success = [200,300): um 201 também é sucesso (paridade com pwd_authorize).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"certificate_alias":"CERT:123","signatures":)"
+        R"([{"id":"doc-1","raw_signature":"QQ=="}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "201 deve ser aceito como sucesso (2xx)";
+    EXPECT_EQ(res->raw_signature.view(), "QQ==");
+}
+
+TEST(BirdIdSignHash, Status401ViraApiErrorComStatusEMensagemDoCorpo) {
+    // Token expirado/sem permissão de assinar → 4xx. ApiError preserva o status
+    // e extrai message/error do corpo para diagnóstico acionável.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        401, R"({"error":"invalid_token","message":"token expirado"})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 401);
+    EXPECT_THAT(res.error().message, HasSubstr("token expirado"));
+}
+
+TEST(BirdIdSignHash, Status500ViraApiErrorComStatusPreservado) {
+    // 5xx = falha do servidor de assinatura → ApiError com status preservado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"message":"internal"})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+}
+
+TEST(BirdIdSignHash, HttpErrorDeTransporteViraApiErrorComStatusZero) {
+    // Falha ABAIXO do HTTP (rede) durante a assinatura → ApiError{status_code=0}.
+    // arrange
+    Harness h;
+    h.http->push_error(HttpError{HttpErrorKind::Network, "conexao recusada", 7});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0)
+        << "erro de transporte é pré-HTTP: status_code 0";
+    EXPECT_FALSE(res.error().message.empty());
+}
+
+TEST(BirdIdSignHash, TlsErrorDeTransporteViraApiErrorComStatusZero) {
+    // ADR-006: falha de verificação TLS chega como HttpError{TlsError} e vira
+    // ApiError pré-HTTP (status 0). O TLS é não-negociável; aqui só o mapeamento.
+    // arrange
+    Harness h;
+    h.http->push_error(
+        HttpError{HttpErrorKind::TlsError, "certificado nao confiavel", 60});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+}
+
+TEST(BirdIdSignHash, Status200ComCorpoMalformadoViraApiError) {
+    // 2xx mas corpo não-JSON → ApiError (fail-secure; não inventa assinatura).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "isto nao eh json {{{"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+}
+
+TEST(BirdIdSignHash, Status200SemArraySignaturesViraApiError) {
+    // 2xx, JSON válido, mas SEM o array signatures (obrigatório) → ApiError.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({"certificate_alias":"CERT:123"})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("signatures"));
+}
+
+TEST(BirdIdSignHash, SignaturesComTipoErradoViraApiError) {
+    // signatures presente mas NÃO-array (ex.: objeto) → contrato quebrado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200, R"({"certificate_alias":"CERT:123","signatures":{"id":"doc-1"}})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("signatures"));
+}
+
+TEST(BirdIdSignHash, PrimeiraSignatureSemRawSignatureViraApiError) {
+    // signatures[0] presente mas SEM raw_signature (obrigatório) → ApiError.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200,
+        R"({"certificate_alias":"CERT:123","signatures":[{"id":"doc-1"}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("raw_signature"));
+}
+
+TEST(BirdIdSignHash, RawSignatureComTipoErradoViraApiError) {
+    // raw_signature presente mas não-string (ex.: número) → contrato quebrado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200,
+        R"({"certificate_alias":"CERT:123","signatures":)"
+        R"([{"id":"doc-1","raw_signature":12345}]})"});
+
+    // act
+    auto res = h.gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("raw_signature"));
+}
+
+TEST(BirdIdSignHash, RawSignatureNaoVazaNoLogDeSucesso) {
+    // ADR-006 (crítico): a raw_signature (segredo) JAMAIS pode aparecer no log,
+    // nem no caminho de sucesso. Usamos um CapturingLogger e um pseudo-valor
+    // base64 que NÃO casa nenhum padrão genérico do Redactor (não-hex40, não-JWT)
+    // — se ele NÃO aparece no log, é porque a impl não o loga (e não porque foi
+    // mascarado por acaso).
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    FakeSecretStore store;
+    BirdIdGateway gateway{http, &store, &log, kBaseUrl};
+    http->push_response(HttpResponse{
+        200,
+        R"({"certificate_alias":"CERT:123","signatures":)"
+        R"([{"id":"doc-1","raw_signature":"cHNldWRvUmF3U2lnTm9Mb2dQbGVhc2U"}]})"});
+
+    // act
+    auto res = gateway.sign_hash(make_sign_hash_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains("cHNldWRvUmF3U2lnTm9Mb2dQbGVhc2U"))
+        << "raw_signature JAMAIS pode aparecer no log (ADR-006)";
 }
 
 // ===========================================================================

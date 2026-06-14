@@ -119,6 +119,17 @@ private:
     [[nodiscard]] static bids::core::CessError local_error(
         std::string_view context, std::string_view reason);
 
+    // Parser defensivo COMPARTILHADO da resposta de TransactionStatus. A mesma
+    // estrutura é devolvida pelo GET /signature-service/<tcn> (C3) e pelo POST
+    // /join-signature/<tcn> (C5); o parse vive em um único lugar (DRY, fail-secure
+    // — ver i_cess_gateway.h). `http_status` é o status HTTP da resposta (preenche
+    // CessError.status_code em falha de parse); `context` nomeia a operação na
+    // mensagem de erro. `body` é o corpo cru já confirmado 2xx pelo chamador.
+    [[nodiscard]] static std::expected<bids::core::TransactionStatus,
+                                       bids::core::CessError>
+    parse_transaction_status(int http_status, std::string_view context,
+                             const std::string& body);
+
     // Stub para métodos ainda não implementados (C1-C6)
     [[nodiscard]] static bids::core::CessError not_implemented(std::string_view method);
 };

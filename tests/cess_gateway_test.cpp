@@ -1333,27 +1333,410 @@ TEST(CessGetTransaction, ParseiaCorpoEspelhandoAFixtureDePreparedHash) {
 }
 
 // ===========================================================================
-// LIMITES: stubs 501 (C4-C6) — contrato ATUAL desta wave
+// join_signature — POST /join-signature/<tcn>  (C5)
 // ===========================================================================
 //
-// Estes métodos ainda não falam com o CESS: retornam CessError{501} ANTES de
-// qualquer HTTP. Travamos o contrato atual (falha cedo, sem chamada de rede)
-// para que, quando forem implementados (C4-C6), a mudança seja detectada e os
-// testes de parse correspondentes sejam adicionados. (ACHADO-Q2-CESS-1)
+// Junta a(s) assinatura(s) (raw_signature base64 vinda do Bird-ID em C4) ao
+// documento preparado no CESS. Corpo:
+//   { "documents":   [{ "id": <id>, "raw_signature": "<base64>" }],
+//     "certificates": ["<PEM URL-encoded>"] }
+// A resposta tem a MESMA estrutura do GET de C3 (TransactionStatus): documentos
+// agora com status "SIGNED" e a URL de download em documents[].result. Por isso
+// o parser de resposta é COMPARTILHADO com get_transaction (helper interno) — um
+// só ponto de parse defensivo, sem duplicação (DRY).
+//
+// SEGURANÇA (ADR-006): raw_signature e o PEM dos certificados são SEGREDO/PII e
+// vão no CORPO da requisição. NUNCA são logados — os testes abaixo travam isso
+// via CapturingLogger. O log carrega só metadados de contrato (tcn / contagem).
+// Tolera TODA a família 2xx (o CESS responde 201; ver nota de contrato).
 
-TEST(CessStubsNaoImplementados, JoinSignatureRetorna501SemChamarHttp) {
+// Resposta de sucesso do join: estrutura de TransactionStatus com o documento
+// já "SIGNED" e a URL de download em "result". Espelha o contrato (CLAUDE.md §4).
+constexpr char kJoinBodyAssinado[] = R"({
+  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
+  "certificate_alias": "CERTIFICADO TESTE:12345678900",
+  "type": "PDFSignature",
+  "hash_algorithm": "SHA256",
+  "status": 200,
+  "eot": true,
+  "documents": [
+    {
+      "id": 0,
+      "original_file_name": "contrato.pdf",
+      "status": "SIGNED",
+      "lifetime": 86372,
+      "result": "http://cess.local/file-transfer/3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74/0",
+      "checksum": "2bb5292b25e540903b088b1343b43de47952ba69"
+    }
+  ]
+})";
+
+// Pseudo-segredos para o join (Allowlist 4 do gitleaks em tests/*_test.cpp). O
+// PEM tem delimitadores BEGIN/END reais para exercitar a redação de bloco PEM.
+constexpr char kRawSignatureBase64[] = "cHNldWRvUmF3U2lnbmF0dXJlQmFzZTY0";
+constexpr char kFakePemCertificate[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "cHNldWRvLWNlcnRpZmljYWRvLWRhLWNhZGVpYS1Vcmwtq6VuY29kZWQ=\n"
+    "-----END CERTIFICATE-----";
+
+// Monta um JoinSignatureRequest (move-only) com UM par doc/assinatura e um PEM.
+JoinSignatureRequest make_join_request_um_doc() {
+    JoinSignatureRequest req;
+    bids::core::SignaturePart part{0};
+    part.raw_signature = SecureString{std::string_view{kRawSignatureBase64}};
+    req.parts.push_back(std::move(part));
+    req.certificates.emplace_back(kFakePemCertificate);
+    return req;
+}
+
+TEST(CessJoinSignature, MontaPostParaJoinSignatureComTcnNaUrl) {
+    // URL = /join-signature/<tcn>; método POST_JSON.
     // arrange
     Harness h;
-    JoinSignatureRequest req;  // vazio basta: o stub falha antes de usar
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_JSON");
+    EXPECT_EQ(call.url, "http://cess.local/join-signature/" + std::string(kTcn));
+}
+
+TEST(CessJoinSignature, CorpoContemDocumentsComIdERawSignature) {
+    // O corpo carrega documents[].id e documents[].raw_signature (a base64 que
+    // saiu do SecureString só aqui, na montagem do JSON — ADR-006).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto body = nlohmann::json::parse(h.http->calls().front().body);
+    ASSERT_TRUE(body.contains("documents"));
+    ASSERT_TRUE(body.at("documents").is_array());
+    ASSERT_EQ(body.at("documents").size(), 1u);
+    const auto& doc = body.at("documents").front();
+    EXPECT_EQ(doc.at("id"), 0);
+    EXPECT_EQ(doc.at("raw_signature"), kRawSignatureBase64);
+}
+
+TEST(CessJoinSignature, CorpoContemCertificatesArray) {
+    // certificates[] carrega o(s) PEM(s) da cadeia.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto body = nlohmann::json::parse(h.http->calls().front().body);
+    ASSERT_TRUE(body.contains("certificates"));
+    ASSERT_TRUE(body.at("certificates").is_array());
+    ASSERT_EQ(body.at("certificates").size(), 1u);
+    EXPECT_EQ(body.at("certificates").front(), kFakePemCertificate);
+}
+
+TEST(CessJoinSignature, ParseiaRespostaAssinadaComStatusSignedEResultUrl) {
+    // A resposta tem a estrutura de TransactionStatus (igual a C3): o documento
+    // vem "SIGNED" e a URL de download em result. É o objetivo de C5.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->tcn, kTcn);
+    EXPECT_EQ(res->status, 200);  // do CORPO (não o HTTP 201)
+    EXPECT_TRUE(res->eot);
+    ASSERT_EQ(res->documents.size(), 1u);
+    const auto& doc0 = res->documents.front();
+    EXPECT_EQ(doc0.id, 0);
+    EXPECT_EQ(doc0.status, "SIGNED");
+    EXPECT_EQ(doc0.original_file_name, "contrato.pdf");
+    EXPECT_EQ(doc0.result,
+              "http://cess.local/file-transfer/"
+              "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74/0");
+}
+
+TEST(CessJoinSignature, ToleraStatus200ComoSucesso) {
+    // Tolerância 2xx: além do 201 do CESS, um 200 também é sucesso.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
+    EXPECT_EQ(res->documents.front().status, "SIGNED");
+}
+
+TEST(CessJoinSignature, ToleraStatus201ComoSucesso) {
+    // O caso REAL documentado do CESS para POST: responde 201.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "201 é status válido do CESS neste POST";
+    EXPECT_EQ(res->status, 200);
+}
+
+TEST(CessJoinSignature, MultiplosPartsVaoTodosNoCorpoNaOrdem) {
+    // O join pode juntar N assinaturas (uma por documento). Todos os parts vão
+    // no array documents[], na ordem, cada um com seu id e raw_signature.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+    JoinSignatureRequest req;
+    for (int i = 0; i < 3; ++i) {
+        bids::core::SignaturePart part{i};
+        part.raw_signature =
+            SecureString{std::string_view{"sig-base64-doc" + std::to_string(i)}};
+        req.parts.push_back(std::move(part));
+    }
+    req.certificates.emplace_back(kFakePemCertificate);
 
     // act
     auto res = h.gateway.join_signature(kTcn, req);
 
     // assert
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status_code, 501);
-    EXPECT_TRUE(h.http->calls().empty());
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto body = nlohmann::json::parse(h.http->calls().front().body);
+    ASSERT_EQ(body.at("documents").size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        const auto& doc = body.at("documents").at(static_cast<std::size_t>(i));
+        EXPECT_EQ(doc.at("id"), i);
+        EXPECT_EQ(doc.at("raw_signature"), "sig-base64-doc" + std::to_string(i));
+    }
 }
+
+TEST(CessJoinSignature, MultiplosCertificatesVaoTodosNoCorpo) {
+    // certificates[] pode ter mais de um PEM (cadeia completa).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kJoinBodyAssinado});
+    JoinSignatureRequest req = make_join_request_um_doc();
+    req.certificates.emplace_back(
+        "-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----");
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, req);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto body = nlohmann::json::parse(h.http->calls().front().body);
+    ASSERT_EQ(body.at("certificates").size(), 2u);
+    EXPECT_EQ(body.at("certificates").at(0), kFakePemCertificate);
+}
+
+TEST(CessJoinSignature, Status400ViraCessErrorComStatusPreservado) {
+    // CESS recusa a junção (ex.: assinatura inválida) → erro de aplicação com o
+    // status preservado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{400, R"({"error":"invalid signature"})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 400);
+}
+
+TEST(CessJoinSignature, Status500ViraCessErrorComStatusPreservado) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+}
+
+TEST(CessJoinSignature, HttpErrorDeTransporteViraCessErrorStatusZero) {
+    // Rede indisponível durante a junção → CessError pré-HTTP (status 0).
+    // arrange
+    Harness h;
+    h.http->push_error(
+        HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(res.error().message.empty());
+}
+
+TEST(CessJoinSignature, TimeoutDeTransporteViraCessErrorStatusZero) {
+    // ADR-004: timeout de read chega como HttpError{Timeout} → CessError status 0.
+    // arrange
+    Harness h;
+    h.http->push_error(HttpError{HttpErrorKind::Timeout, "estourou", 28});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+}
+
+TEST(CessJoinSignature, Sucesso2xxComJsonMalformadoViraCessError) {
+    // Parse defensivo (fail-secure): 2xx com corpo que não é JSON → erro cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, "<<< nao json >>>"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST(CessJoinSignature, Sucesso2xxSemTcnObrigatorioViraCessError) {
+    // O parser compartilhado com C3 exige tcn (fail-secure). 2xx sem tcn → erro.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"status":200,"eot":true,"documents":[]})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("tcn"));
+}
+
+TEST(CessJoinSignature, Sucesso2xxSemDocumentsObrigatorioViraCessError) {
+    // documents[] é obrigatório no parser compartilhado (fail-secure).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201, R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("documents"));
+}
+
+TEST(CessJoinSignature, DocumentoSemIdObrigatorioViraCessError) {
+    // O mesmo parse defensivo por documento de C3: id obrigatório.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        201,
+        R"({"tcn":"3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74","status":200,)"
+        R"("documents":[{"status":"SIGNED"}]})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    EXPECT_THAT(res.error().message, HasSubstr("id"));
+}
+
+TEST(CessJoinSignature, RawSignatureNaoVazaNoLog) {
+    // ADR-006 (crítico): a raw_signature (segredo) vai no CORPO da requisição,
+    // mas JAMAIS pode aparecer no log. Usamos um CapturingLogger e um pseudo-valor
+    // base64 que NÃO casa nenhum padrão genérico do Redactor (não-hex40, não-JWT)
+    // — assim, se ele NÃO aparece no log, é porque a impl não o loga (e não porque
+    // o redactor o mascarou por acaso).
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = gw.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains(kRawSignatureBase64))
+        << "raw_signature JAMAIS pode aparecer no log (ADR-006)";
+}
+
+TEST(CessJoinSignature, PemDoCertificadoNaoVazaNoLog) {
+    // ADR-006: o PEM dos certificados é PII e também não pode vazar no log. O
+    // corpo do bloco PEM (a parte base64 entre BEGIN/END) não deve aparecer.
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    http->push_response(HttpResponse{201, kJoinBodyAssinado});
+
+    // act
+    auto res = gw.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains("cHNldWRvLWNlcnRpZmljYWRv"))
+        << "o conteúdo do PEM JAMAIS pode aparecer no log (ADR-006)";
+}
+
+TEST(CessJoinSignature, BodyDeErroSanitizadoNaoVazaRawSignatureNemPem) {
+    // Mesmo no caminho de ERRO (status >= 400), o body que o CESS devolver é
+    // sanitizado, e a impl não ecoa o request. Garante que o segredo enviado não
+    // reaparece via CessError.body/message (defense-in-depth).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        400,
+        R"({"error":"invalid signature","echo":"cHNldWRvUmF3U2lnbmF0dXJl"})"});
+
+    // act
+    auto res = h.gateway.join_signature(kTcn, make_join_request_um_doc());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 400);
+    // o raw_signature que NÓS enviamos não deve estar na mensagem/erro
+    EXPECT_EQ(res.error().message.find(kRawSignatureBase64), std::string::npos);
+    EXPECT_EQ(res.error().body.find(kRawSignatureBase64), std::string::npos);
+}
+
+// ===========================================================================
+// LIMITES: stub 501 (C6 download) — contrato ATUAL desta wave
+// ===========================================================================
+//
+// download_document ainda não fala com o CESS: retorna CessError{501} ANTES de
+// qualquer HTTP. Travamos o contrato atual (falha cedo, sem rede) para que,
+// quando for implementado (C6), a mudança seja detectada. (ACHADO-Q2-CESS-1)
 
 TEST(CessStubsNaoImplementados, DownloadDocumentRetorna501SemChamarHttp) {
     // arrange
