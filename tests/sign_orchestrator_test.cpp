@@ -37,9 +37,11 @@
 #include "core/interfaces/i_bird_id_gateway.h"
 #include "core/interfaces/i_cess_gateway.h"
 #include "core/models/flow_state.h"
+#include "platform/cess_gateway.h"  // S15: CessGateway REAL sobre FakeHttpClient
 #include "platform/test_doubles/fake_bird_id_gateway.h"
 #include "platform/test_doubles/fake_cess_gateway.h"
 #include "platform/test_doubles/fake_clock.h"
+#include "platform/test_doubles/fake_http_client.h"  // S15: prova a propagação ao HTTP
 #include "platform/test_doubles/fake_logger.h"
 #include "platform/test_doubles/fake_secret_store.h"
 #include "shared/secure_string.h"
@@ -1575,6 +1577,80 @@ TEST_F(SignOrchestratorDeadlineTest, DentroDoPrazoConcluiNormalmente) {
     // assert
     ASSERT_TRUE(result.has_value()) << result.error().message;
     EXPECT_EQ(last_state(), FlowState::Done);
+}
+
+// ===========================================================================
+// S15 — propagação do stop_token do run() até a camada HTTP (ponta-a-ponta)
+// ===========================================================================
+//
+// Os testes acima usam o FakeCessGateway (que captura o stop_token mas não chega à
+// camada HTTP). Para provar a propagação ponta-a-ponta do ADR-004 do MID até o
+// transporte, este caso monta o CessGateway REAL sobre o FakeHttpClient e injeta
+// ESSE gateway no orquestrador. O Bird-ID segue como fake (a auth via
+// ReusableSession nem o toca antes de C4). Asserção central: o stop_token que o
+// run() recebeu é o MESMO que chega ao IHttpClient na 1ª chamada CESS (create_
+// transaction) — stop_possible() distingue "propagado" de "default {}";
+// stop_requested() reflete o source do run().
+//
+// O fluxo é abortado já em C1 (FakeHttpClient devolve HTTP 4xx → StepError
+// permanente): o teste foca a PROPAGAÇÃO, não o happy path (coberto à exaustão com
+// os fakes). Como C1 é a 1ª chamada CESS, basta inspecionar a 1ª Call do HTTP.
+TEST_F(SignOrchestratorTest, StopTokenDoRunChegaAcamadaHttpViaCessGatewayReal) {
+    // arrange — CessGateway REAL sobre FakeHttpClient; Bird-ID fake (auth reusada).
+    auto http = std::make_shared<bids::platform::test_doubles::FakeHttpClient>();
+    bids::platform::CessGateway real_cess{http, /*logger=*/&logger_,
+                                          "http://cess.local"};
+    // 1ª (e única) resposta: 422 → C1 falha como permanente e o fluxo aborta cedo.
+    http->push_response(bids::core::HttpResponse{422, R"({"message":"stop"})"});
+
+    SignOrchestrator orch{bird_, real_cess, secrets_, clock_, logger_, fast_config()};
+    std::stop_source src;  // o MESMO source que o run() vai segurar
+
+    // act — sessão reusada não toca o Bird-ID; a 1ª chamada de rede é o C1 do CESS.
+    auto result = orch.run(request_with_reusable_session(), collector(),
+                           src.get_token());
+
+    // assert — o fluxo abortou (C1 = 422) e a chamada HTTP carregou o token do run.
+    ASSERT_FALSE(result.has_value()) << "C1 com 422 deve abortar o fluxo";
+    ASSERT_GE(http->calls().size(), 1u)
+        << "create_transaction (C1) deve ter emitido uma chamada HTTP";
+    const auto& c1 = http->calls().front();
+    EXPECT_EQ(c1.method, "POST_JSON");
+    EXPECT_TRUE(c1.stop_possible())
+        << "o stop_token do run() deve chegar à camada HTTP (ADR-004 ponta-a-ponta)";
+    EXPECT_FALSE(c1.stop_requested()) << "o source não foi sinalizado neste caso";
+}
+
+TEST_F(SignOrchestratorTest, StopPedidoNoRunEhVistoSinalizadoNaCamadaHttp) {
+    // Variante: o run() recebe um stop JÁ sinalizado. O orquestrador aborta ENTRE
+    // etapas antes de C1 (checkpoint inicial), então nenhuma chamada HTTP sai — o
+    // que JÁ prova que o cancelamento foi observado. Mas se, por liberdade de
+    // implementação, alguma chamada saísse, ela teria de ver o stop sinalizado
+    // (não o default {}). Cobrimos ambos os mundos: ou zero chamadas, ou chamada
+    // com stop_requested()==true. Em nenhum caso uma chamada sai com o default.
+    // arrange
+    auto http = std::make_shared<bids::platform::test_doubles::FakeHttpClient>();
+    bids::platform::CessGateway real_cess{http, /*logger=*/&logger_,
+                                          "http://cess.local"};
+    http->push_response(bids::core::HttpResponse{422, R"({"message":"stop"})"});
+    SignOrchestrator orch{bird_, real_cess, secrets_, clock_, logger_, fast_config()};
+    std::stop_source src;
+    src.request_stop();  // cancelado ANTES do run
+
+    // act
+    auto result = orch.run(request_with_reusable_session(), collector(),
+                           src.get_token());
+
+    // assert — cancelou; se houve chamada HTTP, ela viu o stop (nunca o default).
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(last_state(), FlowState::Error);
+    for (const auto& call : http->calls()) {
+        EXPECT_TRUE(call.stop_possible())
+            << "nenhuma chamada CESS deve sair com o default {} quando o run() tem "
+               "um stop_source associado";
+        EXPECT_TRUE(call.stop_requested())
+            << "se uma chamada saiu, deve ver o cancelamento já pedido no run()";
+    }
 }
 
 }  // namespace

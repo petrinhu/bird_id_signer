@@ -29,6 +29,7 @@
 
 #include <expected>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -170,9 +171,18 @@ public:
     virtual void set_session_auth(bids::shared::SecureString token,
                                   std::string authorization) = 0;
 
+    // --- CANCELAMENTO COOPERATIVO (ADR-004, S15) ---------------------------
+    // Cada método de rede recebe um std::stop_token como ÚLTIMO parâmetro
+    // (defaulted {}). A implementação concreta o REPASSA ao IHttpClient, que o
+    // liga ao CURLOPT_XFERINFOFUNCTION: sinalizar o stop_source aborta a
+    // transferência HTTP EM CURSO dentro da etapa (não só ENTRE etapas). O default
+    // {} (sem source associado) = sem cancelamento, preservando os call-sites que
+    // não cancelam. set_session_auth é setter — NÃO recebe token.
+
     // POST /signature-service. Cria a transação e devolve o tcn.
     [[nodiscard]] virtual std::expected<CreateTransactionResponse, CessError>
-    create_transaction(const CreateTransactionRequest& request) = 0;
+    create_transaction(const CreateTransactionRequest& request,
+                       std::stop_token stop = {}) = 0;
 
     // POST /file-transfer/<tcn>/eot/<sig_id>. Faz upload (multipart) de um
     // arquivo do disco. sig_id default "default"; file_path por const ref de
@@ -181,16 +191,18 @@ public:
     [[nodiscard]] virtual std::expected<UploadResult, CessError>
     upload_document(std::string_view tcn,
                     std::string_view file_path,
-                    std::string_view sig_id = "default") = 0;
+                    std::string_view sig_id = "default",
+                    std::stop_token stop = {}) = 0;
 
     // GET /signature-service/<tcn>. Lê o estado e o prepared_hash. Tolera 2xx
     // (ver nota de contrato no topo).
     [[nodiscard]] virtual std::expected<TransactionStatus, CessError>
-    get_transaction(std::string_view tcn) = 0;
+    get_transaction(std::string_view tcn, std::stop_token stop = {}) = 0;
 
     // POST /join-signature/<tcn>. Junta a(s) assinatura(s) ao documento.
     [[nodiscard]] virtual std::expected<TransactionStatus, CessError>
-    join_signature(std::string_view tcn, const JoinSignatureRequest& request) = 0;
+    join_signature(std::string_view tcn, const JoinSignatureRequest& request,
+                   std::stop_token stop = {}) = 0;
 
     // GET /file-transfer/<tcn>/<doc_id>. Baixa o arquivo assinado e o grava em
     // base_dir/filename.
@@ -210,11 +222,13 @@ public:
     download_document(std::string_view tcn,
                       int doc_id,
                       std::string_view base_dir,
-                      std::string_view filename) = 0;
+                      std::string_view filename,
+                      std::stop_token stop = {}) = 0;
 
     // POST /revoke. Revoga a sessão (logout). access_token por const&.
     [[nodiscard]] virtual std::expected<void, CessError>
-    revoke_session(const SecureString& access_token) = 0;
+    revoke_session(const SecureString& access_token,
+                   std::stop_token stop = {}) = 0;
 
 protected:
     ICessGateway() = default;

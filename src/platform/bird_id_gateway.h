@@ -32,6 +32,7 @@
 
 #include <expected>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -77,23 +78,25 @@ public:
     BirdIdGateway(BirdIdGateway&&) noexcept = default;
     BirdIdGateway& operator=(BirdIdGateway&&) noexcept = default;
 
+    // stop: cancelamento cooperativo repassado ao IHttpClient (ADR-004/S15).
     [[nodiscard]] std::expected<PwdAuthorizeResponse, ApiError>
-    pwd_authorize(const PwdAuthorizeRequest& req) override;
+    pwd_authorize(const PwdAuthorizeRequest& req, std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<SignHashResponse, ApiError>
-    sign_hash(const SignHashRequest& req) override;
+    sign_hash(const SignHashRequest& req, std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<UserDiscoveryResponse, ApiError>
-    user_discovery(std::string_view cpf_cnpj) override;
+    user_discovery(std::string_view cpf_cnpj, std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<CertificateDiscoveryResponse, ApiError>
-    certificate_discovery(const bids::shared::SecureString& access_token) override;
+    certificate_discovery(const bids::shared::SecureString& access_token,
+                          std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<StartPushResponse, ApiError>
-    start_push(const StartPushRequest& req) override;
+    start_push(const StartPushRequest& req, std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<PollPushResponse, ApiError>
-    poll_push_token(std::string_view short_token) override;
+    poll_push_token(std::string_view short_token, std::stop_token stop = {}) override;
 
 private:
     std::shared_ptr<bids::core::IHttpClient> http_;

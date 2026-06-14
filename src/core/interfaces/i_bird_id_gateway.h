@@ -19,6 +19,7 @@
 // ---------------------------------------------------------------------------
 
 #include <expected>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -172,34 +173,42 @@ class IBirdIdGateway {
 public:
     virtual ~IBirdIdGateway() = default;
 
+    // --- CANCELAMENTO COOPERATIVO (ADR-004, S15) ---------------------------
+    // Cada método de rede recebe um std::stop_token como ÚLTIMO parâmetro
+    // (defaulted {}); a implementação concreta o repassa ao IHttpClient
+    // (CURLOPT_XFERINFOFUNCTION). Sinalizar o stop_source aborta a transferência
+    // EM CURSO dentro da etapa. Default {} = sem cancelamento (call-sites antigos
+    // seguem inalterados).
+
     // POST /v0/oauth/pwd_authorize. Autentica CPF+OTP e abre a sessão.
     [[nodiscard]] virtual std::expected<PwdAuthorizeResponse, ApiError>
-    pwd_authorize(const PwdAuthorizeRequest& request) = 0;
+    pwd_authorize(const PwdAuthorizeRequest& request, std::stop_token stop = {}) = 0;
 
     // POST /v0/oauth/signature. Assina o prepared_hash do documento.
     [[nodiscard]] virtual std::expected<SignHashResponse, ApiError>
-    sign_hash(const SignHashRequest& request) = 0;
+    sign_hash(const SignHashRequest& request, std::stop_token stop = {}) = 0;
 
     // POST /v0/oauth/user-discovery. Descobre o provider/slots de um CPF/CNPJ.
     // Operação read-only; não exige sessão.
     [[nodiscard]] virtual std::expected<UserDiscoveryResponse, ApiError>
-    user_discovery(std::string_view cpf_cnpj) = 0;
+    user_discovery(std::string_view cpf_cnpj, std::stop_token stop = {}) = 0;
 
     // GET /v0/oauth/certificate-discovery. Lista certificados da sessão ativa.
     // access_token por const& (a sessão segue de posse do chamador).
     [[nodiscard]] virtual std::expected<CertificateDiscoveryResponse, ApiError>
-    certificate_discovery(const SecureString& access_token) = 0;
+    certificate_discovery(const SecureString& access_token,
+                          std::stop_token stop = {}) = 0;
 
     // POST /v0/oauth/start. Inicia autenticação Push/QR sem OTP digitado.
     // Devolve o qr_code (exibir na UI) e o short_token (polling).
     [[nodiscard]] virtual std::expected<StartPushResponse, ApiError>
-    start_push(const StartPushRequest& request) = 0;
+    start_push(const StartPushRequest& request, std::stop_token stop = {}) = 0;
 
     // GET /v0/oauth/token (polling). Passa o short_token como Bearer.
     // Retorna access_token quando aprovado; ApiError{202,...} se ainda pendente.
     // O caller faz polling com intervalo crescente até auth_ttl expirar.
     [[nodiscard]] virtual std::expected<PollPushResponse, ApiError>
-    poll_push_token(std::string_view short_token) = 0;
+    poll_push_token(std::string_view short_token, std::stop_token stop = {}) = 0;
 
 protected:
     IBirdIdGateway() = default;

@@ -28,6 +28,7 @@
 #include <chrono>
 #include <filesystem>
 #include <optional>
+#include <stop_token>  // std::stop_token propagado às etapas (ADR-004/S15)
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -199,7 +200,7 @@ SignOrchestrator::authenticate(SignFlowRequest& request,
     req.provider = std::move(login.provider);
     req.scope = "signature_session";  // ADR-008: reutilizável p/ desktop
 
-    auto auth = bird_.pwd_authorize(req);
+    auto auth = bird_.pwd_authorize(req, stop);  // S15: stop ponta-a-ponta
     if (!auth) {
         // NÃO loga o ApiError.body cru (pode conter eco de credencial); loga só
         // o status e uma nota sanitizada. O usuário recebe mensagem sem jargão.
@@ -227,7 +228,8 @@ SignOrchestrator::authenticate(SignFlowRequest& request,
 // --- Etapa 4 (F5): C1 create_transaction -----------------------------------
 std::expected<void, StepError>
 SignOrchestrator::create_transaction(const SignFlowRequest& request,
-                                     bids::core::TransactionContext& ctx) {
+                                     bids::core::TransactionContext& ctx,
+                                     const std::stop_token& stop) {
     bids::core::CreateTransactionRequest req;
     req.certificate_alias = request.certificate_alias;  // G5
     req.type = request.document.type;                   // G4
@@ -239,7 +241,7 @@ SignOrchestrator::create_transaction(const SignFlowRequest& request,
         req.signature_settings = *request.signature_settings;
     }
 
-    auto resp = cess_.create_transaction(req);
+    auto resp = cess_.create_transaction(req, stop);  // S15: stop ponta-a-ponta
     if (!resp) {
         logger_.warn("SignOrchestrator: falha ao criar transacao no CESS (status " +
                      std::to_string(resp.error().status_code) + ")");
@@ -259,12 +261,15 @@ SignOrchestrator::create_transaction(const SignFlowRequest& request,
 // --- Etapa 5 (F5): C2 upload_document ---------------------------------------
 std::expected<void, StepError>
 SignOrchestrator::upload(const SignFlowRequest& request,
-                         const bids::core::TransactionContext& ctx) {
+                         const bids::core::TransactionContext& ctx,
+                         const std::stop_token& stop) {
     // O contrato da porta recebe file_path por string_view; a impl converte o
     // path. eot default "default"/"eot" é tratado na borda do gateway (C2). Um
     // documento por fluxo no 1.0 (lote = I2 pós-1.0) → sig_id "default".
     const std::string file_path = request.document.path.string();
-    auto resp = cess_.upload_document(ctx.tcn, file_path);
+    // S15: repassa o stop (upload é a transferência mais longa → mais importante
+    // de cancelar em curso). sig_id explícito p/ posicionar o stop como 4º arg.
+    auto resp = cess_.upload_document(ctx.tcn, file_path, "default", stop);
     if (!resp) {
         logger_.warn("SignOrchestrator: falha no upload do documento (status " +
                      std::to_string(resp.error().status_code) + ")");
@@ -325,7 +330,7 @@ SignOrchestrator::poll_prepared_hash(
                 "Tempo excedido ao preparar o documento. Tente novamente.", true});
         }
 
-        auto resp = cess_.get_transaction(ctx.tcn);
+        auto resp = cess_.get_transaction(ctx.tcn, stop);  // S15: stop no GET
         if (resp) {
             if (hash_ready(*resp)) {
                 ctx.documents = std::move(resp->documents);
@@ -414,7 +419,8 @@ target_document_ctx(const bids::core::TransactionContext& ctx) noexcept {
 // --- Etapa 7 (F7): C4 sign_hash no Bird-ID ----------------------------------
 std::expected<void, StepError>
 SignOrchestrator::sign_hash(const SessionState& session,
-                            bids::core::TransactionContext& ctx) {
+                            bids::core::TransactionContext& ctx,
+                            const std::stop_token& stop) {
     const auto* doc = target_document_ctx(ctx);
     if (doc == nullptr || doc->prepared_hash.empty()) {
         // Defensivo: o polling deveria garantir o hash; se chegou aqui sem ele, é
@@ -436,7 +442,7 @@ SignOrchestrator::sign_hash(const SessionState& session,
     // hash_algorithm OID SHA-256 e signature_format "CMS" (detached, p/ o join)
     // são defaults do Back; não sobrescrevemos.
 
-    auto resp = bird_.sign_hash(req);
+    auto resp = bird_.sign_hash(req, stop);  // S15: stop ponta-a-ponta
     if (!resp) {
         logger_.warn("SignOrchestrator: falha na assinatura do hash (status " +
                      std::to_string(resp.error().status_code) + ")");
@@ -491,7 +497,7 @@ SignOrchestrator::join_with_idempotency(bids::core::TransactionContext& ctx,
     std::chrono::milliseconds delay = config_.poll_initial_delay;
 
     for (int attempt = 1; attempt <= kMaxJoinAttempts; ++attempt) {
-        auto resp = cess_.join_signature(ctx.tcn, req);
+        auto resp = cess_.join_signature(ctx.tcn, req, stop);  // S15: stop no join
         if (resp) {
             logger_.info("SignOrchestrator: assinatura juntada (tcn=" + ctx.tcn +
                          ", tentativa " + std::to_string(attempt) + ")");
@@ -513,7 +519,7 @@ SignOrchestrator::join_with_idempotency(bids::core::TransactionContext& ctx,
         // perdido com o servidor JÁ tendo assinado. GET confirma:
         logger_.info("SignOrchestrator: join transitorio; verificando se o "
                      "documento ja foi assinado (guard de idempotencia)");
-        auto check = cess_.get_transaction(ctx.tcn);
+        auto check = cess_.get_transaction(ctx.tcn, stop);  // S15: stop no guard
         if (check && already_signed(*check)) {
             // effectively-once: o servidor já assinou. PULA o re-join e segue.
             logger_.info("SignOrchestrator: documento ja estava assinado "
@@ -545,7 +551,7 @@ SignOrchestrator::join_with_idempotency(bids::core::TransactionContext& ctx,
 std::expected<void, StepError>
 SignOrchestrator::download(const SignFlowRequest& request,
                            const bids::core::TransactionContext& ctx,
-                           SignFlowResult& out) {
+                           SignFlowResult& out, const std::stop_token& stop) {
     namespace fs = std::filesystem;
 
     const auto* doc = target_document_ctx(ctx);
@@ -582,8 +588,9 @@ SignOrchestrator::download(const SignFlowRequest& request,
     }
 
     // C6 com a API evoluída: base confiável (resolvida) + filename não-confiável.
+    // S15: repassa o stop (download é transferência longa → cancelável em curso).
     auto r = cess_.download_document(ctx.tcn, doc->id, canon_base.string(),
-                                     filename);
+                                     filename, stop);
     if (!r) {
         logger_.warn("SignOrchestrator: falha ao baixar o documento assinado "
                      "(status " + std::to_string(r.error().status_code) + ")");
@@ -619,6 +626,9 @@ void SignOrchestrator::compensate(const SessionState& session) {
     }
     // O revoke é best-effort: a falha não tem ação de recuperação (o token expira
     // pelo lifetime de qualquer forma). Loga sem vazar o token (ADR-006).
+    // S15: a compensação NÃO recebe o stop_token do fluxo de propósito — a limpeza
+    // (revoke) deve rodar mesmo quando o usuário cancelou; cancelá-la pelo mesmo
+    // token deixaria a sessão órfã. Usa o default {} (sem cancelamento).
     auto r = cess_.revoke_session(session.access_token);
     if (!r) {
         logger_.warn("SignOrchestrator: revoke da sessao falhou (status " +
@@ -772,7 +782,9 @@ SignOrchestrator::run(SignFlowRequest request,
     }
 
     // --- Etapa 4: C1 create_transaction (F5) --------------------------------
-    if (auto r = create_transaction(request, ctx); !r) {
+    // S15: o MESMO stop_token do run() flui a cada etapa de rede; uma transferência
+    // em curso aborta no cancelamento (ADR-004), não só ENTRE etapas (checkpoint).
+    if (auto r = create_transaction(request, ctx, stop); !r) {
         return fail(std::move(r).error());
     }
     if (auto abort = checkpoint()) {
@@ -781,7 +793,7 @@ SignOrchestrator::run(SignFlowRequest request,
 
     // --- Etapa 5: C2 upload_document (F5) ------------------------------------
     emit(current, FlowState::Uploading, 0.25, "Enviando o documento", progress);
-    if (auto r = upload(request, ctx); !r) {
+    if (auto r = upload(request, ctx, stop); !r) {
         return fail(std::move(r).error());
     }
     if (auto abort = checkpoint()) {
@@ -800,7 +812,7 @@ SignOrchestrator::run(SignFlowRequest request,
 
     // --- Etapa 7: C4 sign_hash no Bird-ID (F7) -------------------------------
     emit(current, FlowState::SigningHash, 0.65, "Assinando o documento", progress);
-    if (auto r = sign_hash(session_state, ctx); !r) {
+    if (auto r = sign_hash(session_state, ctx, stop); !r) {
         return fail(std::move(r).error());
     }
     if (auto abort = checkpoint()) {
@@ -821,7 +833,7 @@ SignOrchestrator::run(SignFlowRequest request,
     emit(current, FlowState::Downloading, 0.92, "Salvando o documento assinado",
          progress);
     SignFlowResult result;
-    if (auto r = download(request, ctx, result); !r) {
+    if (auto r = download(request, ctx, result, stop); !r) {
         return fail(std::move(r).error());
     }
 

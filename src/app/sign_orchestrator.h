@@ -92,15 +92,18 @@ private:
     // type (G4), policy AD_RB (default do Back/ADR-013) e SignatureSettings (G9,
     // só PDF). Em sucesso preenche ctx.tcn/ctx.certificate_alias e NÃO transita
     // (o caller transita a Uploading antes de C2). Em falha → StepError.
+    // stop: propagado ao gateway (cancelamento cooperativo em curso — ADR-004/S15).
     [[nodiscard]] std::expected<void, bids::core::StepError>
     create_transaction(const SignFlowRequest& request,
-                       bids::core::TransactionContext& ctx);
+                       bids::core::TransactionContext& ctx,
+                       const std::stop_token& stop);
 
     // Etapa 5 (F5): C2 upload_document (multipart). Envia o arquivo do disco
     // (Document.path) vinculado ao ctx.tcn. Em falha → StepError (compensação
-    // passiva: o TCN expira sozinho — §2.2).
+    // passiva: o TCN expira sozinho — §2.2). stop: propagado ao gateway (S15).
     [[nodiscard]] std::expected<void, bids::core::StepError>
-    upload(const SignFlowRequest& request, const bids::core::TransactionContext& ctx);
+    upload(const SignFlowRequest& request, const bids::core::TransactionContext& ctx,
+           const std::stop_token& stop);
 
     // Etapa 6 (F6): C3 get_transaction com POLLING do prepared_hash. Em modo
     // async o documento pode voltar PENDING sem hash; faz backoff exponencial
@@ -113,9 +116,11 @@ private:
 
     // Etapa 7 (F7): C4 sign_hash no Bird-ID. Assina o prepared_hash do documento
     // alvo; preenche ctx.raw_signatures (SecureString — ADR-006). signature_format
-    // CMS (detached, p/ o join). Em falha → StepError.
+    // CMS (detached, p/ o join). Em falha → StepError. stop: propagado ao gateway
+    // (S15).
     [[nodiscard]] std::expected<void, bids::core::StepError>
-    sign_hash(const SessionState& session, bids::core::TransactionContext& ctx);
+    sign_hash(const SessionState& session, bids::core::TransactionContext& ctx,
+              const std::stop_token& stop);
 
     // Etapa 8 (F7): C5 join_signature com GUARD de idempotência (§2.3). Antes de
     // re-tentar o join verifica via C3 se o documento JÁ está SIGNED (join
@@ -128,10 +133,11 @@ private:
     // Etapa 9 (F8): C6 download_document. Resolve/valida a base_dir 1× (CWE-22
     // defense-in-depth no Mid) + delega a contenção fail-secure ao Back (a API
     // recebe base confiável + filename do CESS). Grava o arquivo assinado e
-    // preenche `out` (SignFlowResult). Em falha → StepError.
+    // preenche `out` (SignFlowResult). Em falha → StepError. stop: propagado ao
+    // gateway (S15).
     [[nodiscard]] std::expected<void, bids::core::StepError>
     download(const SignFlowRequest& request, const bids::core::TransactionContext& ctx,
-             SignFlowResult& out);
+             SignFlowResult& out, const std::stop_token& stop);
 
     // Compensação SAGA reversa (§2 / F9). Executada em QUALQUER caminho de falha
     // ou cancelamento. Revoke CONDICIONAL: revoga só o token criado NESTE fluxo e

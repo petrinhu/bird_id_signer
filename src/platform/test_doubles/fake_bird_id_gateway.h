@@ -15,6 +15,7 @@
 
 #include <expected>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -207,7 +208,8 @@ public:
     // ---- IBirdIdGateway -----------------------------------------------------
 
     [[nodiscard]] std::expected<PwdAuthorizeResponse, ApiError>
-    pwd_authorize(const PwdAuthorizeRequest& request) override {
+    pwd_authorize(const PwdAuthorizeRequest& request,
+                  std::stop_token /*stop*/ = {}) override {
         ++pwd_authorize_calls_;
         // Captura só os campos não-secretos (ADR-006: não copia client_secret/otp).
         CapturedPwdRequest cap;
@@ -236,7 +238,8 @@ public:
     }
 
     [[nodiscard]] std::expected<SignHashResponse, ApiError>
-    sign_hash(const SignHashRequest& /*request*/) override {
+    sign_hash(const SignHashRequest& /*request*/,
+              std::stop_token /*stop*/ = {}) override {
         ++sign_hash_calls_;
         if (sign_hash_error_) {
             return std::unexpected(*sign_hash_error_);
@@ -253,7 +256,8 @@ public:
     }
 
     [[nodiscard]] std::expected<UserDiscoveryResponse, ApiError>
-    user_discovery(std::string_view /*cpf_cnpj*/) override {
+    user_discovery(std::string_view /*cpf_cnpj*/,
+                   std::stop_token /*stop*/ = {}) override {
         ++user_discovery_calls_;
         if (user_discovery_error_) {
             return std::unexpected(*user_discovery_error_);
@@ -266,7 +270,8 @@ public:
     }
 
     [[nodiscard]] std::expected<CertificateDiscoveryResponse, ApiError>
-    certificate_discovery(const SecureString& /*access_token*/) override {
+    certificate_discovery(const SecureString& /*access_token*/,
+                          std::stop_token /*stop*/ = {}) override {
         ++certificate_discovery_calls_;
         if (certificate_discovery_error_) {
             return std::unexpected(*certificate_discovery_error_);
@@ -279,7 +284,8 @@ public:
     }
 
     [[nodiscard]] std::expected<StartPushResponse, ApiError>
-    start_push(const StartPushRequest& /*request*/) override {
+    start_push(const StartPushRequest& /*request*/,
+               std::stop_token /*stop*/ = {}) override {
         ++start_push_calls_;
         if (start_push_error_) {
             return std::unexpected(*start_push_error_);
@@ -292,7 +298,8 @@ public:
     }
 
     [[nodiscard]] std::expected<PollPushResponse, ApiError>
-    poll_push_token(std::string_view /*short_token*/) override {
+    poll_push_token(std::string_view /*short_token*/,
+                    std::stop_token /*stop*/ = {}) override {
         ++poll_push_calls_;
         if (poll_push_error_) {
             return std::unexpected(*poll_push_error_);

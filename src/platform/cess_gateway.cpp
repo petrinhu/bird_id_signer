@@ -18,6 +18,7 @@
 #include <cstdlib>     // mkstemp
 #include <filesystem>
 #include <span>
+#include <stop_token>  // cancelamento cooperativo ponta-a-ponta (ADR-004/S15)
 #include <string>
 #include <system_error>
 #include <utility>
@@ -259,7 +260,8 @@ CessError CessGateway::local_error(std::string_view context,
 // revoke_session — POST /revoke
 // ---------------------------------------------------------------------------
 std::expected<void, CessError>
-CessGateway::revoke_session(const bids::shared::SecureString& access_token) {
+CessGateway::revoke_session(const bids::shared::SecureString& access_token,
+                            std::stop_token stop) {
     if (logger_) {
         logger_->info("revoke_session: revogando sessão no CESS");
     }
@@ -275,7 +277,9 @@ CessGateway::revoke_session(const bids::shared::SecureString& access_token) {
         "Authorization: Bearer " + std::string(access_token.view());
     std::array<std::string, 1> headers{auth};
 
-    auto res = http_->post_json(url, body, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (única chamada HTTP do método).
+    auto res = http_->post_json(url, body, std::span<const std::string>(headers),
+                                std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "revoke_session");
         if (logger_) logger_->error(err.message);
@@ -319,7 +323,7 @@ CessGateway::revoke_session(const bids::shared::SecureString& access_token) {
 // ---------------------------------------------------------------------------
 std::expected<bids::core::CreateTransactionResponse, CessError>
 CessGateway::create_transaction(
-    const bids::core::CreateTransactionRequest& request) {
+    const bids::core::CreateTransactionRequest& request, std::stop_token stop) {
     if (logger_) {
         // type é metadado de contrato (não-segredo); alias real fica fora do log.
         logger_->info(Redactor::sanitize(
@@ -373,8 +377,10 @@ CessGateway::create_transaction(
     std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
+    // S15: repassa o stop_token ao transporte (cancelamento cooperativo, ADR-004).
     auto res = http_->post_json(url, payload,
-                                std::span<const std::string>(headers));
+                                std::span<const std::string>(headers),
+                                std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "create_transaction");
         if (logger_) logger_->error(err.message);
@@ -438,7 +444,8 @@ CessGateway::create_transaction(
 std::expected<bids::core::UploadResult, CessError>
 CessGateway::upload_document(std::string_view tcn,
                              std::string_view file_path,
-                             std::string_view sig_id) {
+                             std::string_view sig_id,
+                             std::stop_token stop) {
     // --- Validação de borda (fail-fast, ANTES de qualquer HTTP) --------------
     // O conteúdo pode ser PII (doc médico): NUNCA logamos o path nem o conteúdo
     // (um caminho pode conter nome de paciente). Logamos só metadados de
@@ -515,8 +522,11 @@ CessGateway::upload_document(std::string_view tcn,
     std::array<std::string, 1> headers{auth_header()};
 
     // O transporte faz STREAMING do arquivo (curl_mime) — não carrega em RAM.
+    // S15: repassa o stop_token (uploads grandes são o caso mais importante de
+    // cancelar uma transferência EM CURSO, ADR-004).
     auto res = http_->post_multipart(url, path, /*field_name=*/"document",
-                                     std::span<const std::string>(headers));
+                                     std::span<const std::string>(headers),
+                                     std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "upload_document");
         if (logger_) logger_->error(err.message);
@@ -747,7 +757,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
 // "status" DENTRO do corpo (vai p/ TransactionStatus.status). O parse defensivo
 // do corpo é delegado a parse_transaction_status (compartilhado com C5).
 std::expected<bids::core::TransactionStatus, CessError>
-CessGateway::get_transaction(std::string_view tcn) {
+CessGateway::get_transaction(std::string_view tcn, std::stop_token stop) {
     if (logger_) {
         // tcn é UUID (não-segredo): identifica a transação no log p/ correlação.
         logger_->info(Redactor::sanitize(
@@ -764,7 +774,9 @@ CessGateway::get_transaction(std::string_view tcn) {
     std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
-    auto res = http_->get(url, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (ADR-004).
+    auto res = http_->get(url, std::span<const std::string>(headers),
+                          std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "get_transaction");
         if (logger_) logger_->error(err.message);
@@ -830,7 +842,8 @@ CessGateway::get_transaction(std::string_view tcn) {
 // Tolera TODA a família 2xx (o CESS responde 201 — anomalia de contrato).
 std::expected<bids::core::TransactionStatus, CessError>
 CessGateway::join_signature(std::string_view tcn,
-                            const bids::core::JoinSignatureRequest& request) {
+                            const bids::core::JoinSignatureRequest& request,
+                            std::stop_token stop) {
     if (logger_) {
         // tcn é UUID (não-segredo); contagens são metadado. raw_signature/PEM
         // JAMAIS entram no log (ADR-006).
@@ -869,8 +882,10 @@ CessGateway::join_signature(std::string_view tcn,
     std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
+    // S15: repassa o stop_token ao transporte (ADR-004).
     auto res = http_->post_json(url, body,
-                                std::span<const std::string>(headers));
+                                std::span<const std::string>(headers),
+                                std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "join_signature");
         if (logger_) logger_->error(err.message);
@@ -1163,7 +1178,8 @@ CessGateway::write_file_atomic(const std::filesystem::path& dest,
 std::expected<void, CessError>
 CessGateway::download_document(std::string_view tcn, int doc_id,
                                std::string_view base_dir,
-                               std::string_view filename) {
+                               std::string_view filename,
+                               std::stop_token stop) {
     // --- 1) Validação de borda anti path-traversal (ANTES de qualquer HTTP) --
     auto safe_dest = resolve_dest_path(base_dir, filename);
     if (!safe_dest) {
@@ -1190,7 +1206,10 @@ CessGateway::download_document(std::string_view tcn, int doc_id,
     // resposta são BYTES binários (PDF/p7s), não JSON.
     std::array<std::string, 1> headers{auth_header()};
 
-    auto res = http_->get(url, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (downloads grandes também devem ser
+    // canceláveis em curso, ADR-004).
+    auto res = http_->get(url, std::span<const std::string>(headers),
+                          std::move(stop));
     if (!res) {
         CessError err = transport_error(res.error(), "download_document");
         if (logger_) logger_->error(err.message);

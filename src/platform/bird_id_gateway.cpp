@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <ctime>
 #include <span>
+#include <stop_token>  // cancelamento cooperativo ponta-a-ponta (ADR-004/S15)
 #include <string>
 #include <utility>
 
@@ -136,7 +137,7 @@ BirdIdGateway::BirdIdGateway(std::shared_ptr<bids::core::IHttpClient> http,
 // pwd_authorize — POST /v0/oauth/pwd_authorize
 // ---------------------------------------------------------------------------
 std::expected<PwdAuthorizeResponse, ApiError>
-BirdIdGateway::pwd_authorize(const PwdAuthorizeRequest& req) {
+BirdIdGateway::pwd_authorize(const PwdAuthorizeRequest& req, std::stop_token stop) {
     if (logger_) {
         logger_->info("pwd_authorize: iniciando para CPF " +
                       Redactor::sanitize(req.cpf));
@@ -161,8 +162,8 @@ BirdIdGateway::pwd_authorize(const PwdAuthorizeRequest& req) {
     const std::string url = endpoint(base_url_, "/v0/oauth/pwd_authorize");
     const std::string body = j.dump();
 
-    // Sem header de auth: as credenciais vão no corpo.
-    auto res = http_->post_json(url, body);
+    // Sem header de auth: as credenciais vão no corpo. S15: repassa o stop_token.
+    auto res = http_->post_json(url, body, {}, std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "pwd_authorize");
         if (logger_) logger_->error(err.message);
@@ -246,7 +247,7 @@ BirdIdGateway::pwd_authorize(const PwdAuthorizeRequest& req) {
 // sign_hash — POST /v0/oauth/signature
 // ---------------------------------------------------------------------------
 std::expected<SignHashResponse, ApiError>
-BirdIdGateway::sign_hash(const SignHashRequest& req) {
+BirdIdGateway::sign_hash(const SignHashRequest& req, std::stop_token stop) {
     if (logger_) {
         logger_->info("sign_hash: assinando hash para certificado '" +
                       Redactor::sanitize(req.certificate_alias) + "'");
@@ -271,7 +272,9 @@ BirdIdGateway::sign_hash(const SignHashRequest& req) {
     const std::string auth = make_bearer_header(req.access_token.view());
     std::array<std::string, 1> headers{auth};
 
-    auto res = http_->post_json(url, body, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (ADR-004).
+    auto res = http_->post_json(url, body, std::span<const std::string>(headers),
+                                std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "sign_hash");
         if (logger_) logger_->error(err.message);
@@ -337,7 +340,7 @@ BirdIdGateway::sign_hash(const SignHashRequest& req) {
 // user_discovery — POST /v0/oauth/user-discovery (read-only, sem sessão)
 // ---------------------------------------------------------------------------
 std::expected<UserDiscoveryResponse, ApiError>
-BirdIdGateway::user_discovery(std::string_view cpf_cnpj) {
+BirdIdGateway::user_discovery(std::string_view cpf_cnpj, std::stop_token stop) {
     if (logger_) {
         logger_->info("user_discovery: consultando provider para " +
                       Redactor::sanitize(std::string(cpf_cnpj)));
@@ -352,7 +355,8 @@ BirdIdGateway::user_discovery(std::string_view cpf_cnpj) {
     const std::string url = endpoint(base_url_, "/v0/oauth/user-discovery");
     const std::string body = j.dump();
 
-    auto res = http_->post_json(url, body);
+    // S15: repassa o stop_token ao transporte (ADR-004).
+    auto res = http_->post_json(url, body, {}, std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "user_discovery");
         if (logger_) logger_->error(err.message);
@@ -407,7 +411,7 @@ BirdIdGateway::user_discovery(std::string_view cpf_cnpj) {
 // ---------------------------------------------------------------------------
 std::expected<CertificateDiscoveryResponse, ApiError>
 BirdIdGateway::certificate_discovery(
-    const bids::shared::SecureString& access_token) {
+    const bids::shared::SecureString& access_token, std::stop_token stop) {
     if (logger_) {
         logger_->info("certificate_discovery: listando certificados da sessão");
     }
@@ -416,7 +420,9 @@ BirdIdGateway::certificate_discovery(
     const std::string auth = make_bearer_header(access_token.view());
     std::array<std::string, 1> headers{auth};
 
-    auto res = http_->get(url, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (ADR-004).
+    auto res = http_->get(url, std::span<const std::string>(headers),
+                          std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "certificate_discovery");
         if (logger_) logger_->error(err.message);
@@ -482,7 +488,7 @@ BirdIdGateway::certificate_discovery(
 // start_push — POST /v0/oauth/start (Push/QR; sem OTP digitado)
 // ---------------------------------------------------------------------------
 std::expected<StartPushResponse, ApiError>
-BirdIdGateway::start_push(const StartPushRequest& req) {
+BirdIdGateway::start_push(const StartPushRequest& req, std::stop_token stop) {
     if (logger_) {
         // CPF é PII e opcional aqui; mascarado. challenge/short_token NUNCA logam.
         logger_->info("start_push: iniciando desafio Push/QR" +
@@ -510,8 +516,8 @@ BirdIdGateway::start_push(const StartPushRequest& req) {
     const std::string url = endpoint(base_url_, "/v0/oauth/start");
     const std::string body = j.dump();
 
-    // Sem header de auth: as credenciais vão no corpo.
-    auto res = http_->post_json(url, body);
+    // Sem header de auth: as credenciais vão no corpo. S15: repassa o stop_token.
+    auto res = http_->post_json(url, body, {}, std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "start_push");
         if (logger_) logger_->error(err.message);
@@ -584,7 +590,7 @@ BirdIdGateway::start_push(const StartPushRequest& req) {
 // real (ApiError padrão, sem ocultar a causa raiz).
 // ---------------------------------------------------------------------------
 std::expected<PollPushResponse, ApiError>
-BirdIdGateway::poll_push_token(std::string_view short_token) {
+BirdIdGateway::poll_push_token(std::string_view short_token, std::stop_token stop) {
     if (logger_) {
         // short_token NUNCA é logado (é credencial de polling — ADR-006).
         logger_->debug("poll_push_token: consultando aprovação do desafio");
@@ -594,7 +600,9 @@ BirdIdGateway::poll_push_token(std::string_view short_token) {
     const std::string auth = make_bearer_header(short_token);
     std::array<std::string, 1> headers{auth};
 
-    auto res = http_->get(url, std::span<const std::string>(headers));
+    // S15: repassa o stop_token ao transporte (ADR-004).
+    auto res = http_->get(url, std::span<const std::string>(headers),
+                          std::move(stop));
     if (!res) {
         ApiError err = transport_error(res.error(), "poll_push_token");
         if (logger_) logger_->error(err.message);

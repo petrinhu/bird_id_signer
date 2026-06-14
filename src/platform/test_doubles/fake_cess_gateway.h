@@ -14,6 +14,7 @@
 #include <expected>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -167,6 +168,14 @@ public:
         return revoke_session_calls_;
     }
 
+    // S15 — stop_token recebido na ÚLTIMA chamada de rede (qualquer método). Um
+    // teste pode asserir stop_possible()/stop_requested() para confirmar que o
+    // cancelamento cooperativo foi propagado até a porta. Default {} antes da 1ª
+    // chamada (sem source).
+    [[nodiscard]] const std::stop_token& last_stop_token() const noexcept {
+        return last_stop_;
+    }
+
     // Zera contadores e respostas.
     void reset() {
         create_transaction_response_.reset();
@@ -186,6 +195,7 @@ public:
         revoke_session_error_.reset();
         last_session_token_.clear();
         last_session_authorization_.clear();
+        last_stop_ = std::stop_token{};  // S15: volta ao default (sem source)
         create_transaction_calls_  = 0;
         upload_document_calls_     = 0;
         get_transaction_calls_     = 0;
@@ -199,8 +209,10 @@ public:
     // ---- ICessGateway -------------------------------------------------------
 
     [[nodiscard]] std::expected<CreateTransactionResponse, CessError>
-    create_transaction(const CreateTransactionRequest& /*request*/) override {
+    create_transaction(const CreateTransactionRequest& /*request*/,
+                       std::stop_token stop = {}) override {
         ++create_transaction_calls_;
+        last_stop_ = std::move(stop);  // S15: observa o token propagado (defaulted)
         // Registra (uma única vez) quantos set_session_auth haviam ocorrido ANTES
         // do 1º create — prova de ordenação para o teste do S13.
         if (set_session_auth_before_first_create_ < 0) {
@@ -219,8 +231,10 @@ public:
     [[nodiscard]] std::expected<UploadResult, CessError>
     upload_document(std::string_view /*tcn*/,
                     std::string_view /*file_path*/,
-                    std::string_view /*sig_id*/ = "default") override {
+                    std::string_view /*sig_id*/ = "default",
+                    std::stop_token stop = {}) override {
         ++upload_document_calls_;
+        last_stop_ = std::move(stop);  // S15
         if (upload_document_error_) {
             return std::unexpected(*upload_document_error_);
         }
@@ -232,8 +246,9 @@ public:
     }
 
     [[nodiscard]] std::expected<TransactionStatus, CessError>
-    get_transaction(std::string_view /*tcn*/) override {
+    get_transaction(std::string_view /*tcn*/, std::stop_token stop = {}) override {
         ++get_transaction_calls_;
+        last_stop_ = std::move(stop);  // S15
         if (get_transaction_hook_) {
             get_transaction_hook_(get_transaction_calls_);
         }
@@ -258,8 +273,10 @@ public:
 
     [[nodiscard]] std::expected<TransactionStatus, CessError>
     join_signature(std::string_view /*tcn*/,
-                   const JoinSignatureRequest& /*request*/) override {
+                   const JoinSignatureRequest& /*request*/,
+                   std::stop_token stop = {}) override {
         ++join_signature_calls_;
+        last_stop_ = std::move(stop);  // S15
         if (!join_signature_queue_.empty()) {
             QueuedStatus q = std::move(join_signature_queue_.front());
             join_signature_queue_.pop_front();
@@ -282,8 +299,10 @@ public:
     download_document(std::string_view /*tcn*/,
                       int /*doc_id*/,
                       std::string_view base_dir,
-                      std::string_view filename) override {
+                      std::string_view filename,
+                      std::stop_token stop = {}) override {
         ++download_document_calls_;
+        last_stop_ = std::move(stop);  // S15
         last_base_dir_ = std::string(base_dir);   // p/ o teste verificar o destino
         last_filename_ = std::string(filename);
         if (download_document_error_) {
@@ -293,8 +312,10 @@ public:
     }
 
     [[nodiscard]] std::expected<void, CessError>
-    revoke_session(const SecureString& /*access_token*/) override {
+    revoke_session(const SecureString& /*access_token*/,
+                   std::stop_token stop = {}) override {
         ++revoke_session_calls_;
+        last_stop_ = std::move(stop);  // S15
         if (revoke_session_error_) {
             return std::unexpected(*revoke_session_error_);
         }
@@ -336,6 +357,9 @@ private:
     // set_session_auth (S13): último token/authorization e ordenação vs create.
     SecureString last_session_token_;
     std::string  last_session_authorization_;
+
+    // S15 — stop_token da última chamada de rede (observável p/ asserir propagação).
+    std::stop_token last_stop_;
 
     int create_transaction_calls_ {0};
     int upload_document_calls_    {0};

@@ -19,6 +19,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -70,28 +71,32 @@ public:
 
     // ---- ICessGateway -------------------------------------------------------
 
-    // POST /revoke — logout.
+    // POST /revoke — logout. stop: cancelamento cooperativo (ADR-004/S15).
     [[nodiscard]] std::expected<void, bids::core::CessError>
-    revoke_session(const bids::shared::SecureString& access_token) override;
+    revoke_session(const bids::shared::SecureString& access_token,
+                   std::stop_token stop = {}) override;
 
     // POST /signature-service (C1) — cria a transação.
     [[nodiscard]] std::expected<bids::core::CreateTransactionResponse, bids::core::CessError>
-    create_transaction(const bids::core::CreateTransactionRequest& request) override;
+    create_transaction(const bids::core::CreateTransactionRequest& request,
+                       std::stop_token stop = {}) override;
 
     // POST /file-transfer/<tcn>/eot/<sig_id> (C2) — upload multipart.
     [[nodiscard]] std::expected<bids::core::UploadResult, bids::core::CessError>
     upload_document(std::string_view tcn,
                     std::string_view file_path,
-                    std::string_view sig_id = "default") override;
+                    std::string_view sig_id = "default",
+                    std::stop_token stop = {}) override;
 
     // GET /signature-service/<tcn> (C3) — lê estado / prepared_hash.
     [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
-    get_transaction(std::string_view tcn) override;
+    get_transaction(std::string_view tcn, std::stop_token stop = {}) override;
 
     // POST /join-signature/<tcn> (C5) — junta a(s) assinatura(s).
     [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
     join_signature(std::string_view tcn,
-                   const bids::core::JoinSignatureRequest& request) override;
+                   const bids::core::JoinSignatureRequest& request,
+                   std::stop_token stop = {}) override;
 
     // GET /file-transfer/<tcn>/<doc_id> (C6) — baixa o documento assinado e o
     // grava em base_dir/filename (F8/§10.1: base CONFIÁVEL + filename
@@ -103,7 +108,8 @@ public:
     download_document(std::string_view tcn,
                       int doc_id,
                       std::string_view base_dir,
-                      std::string_view filename) override;
+                      std::string_view filename,
+                      std::stop_token stop = {}) override;
 
 private:
     std::shared_ptr<bids::core::IHttpClient> http_;

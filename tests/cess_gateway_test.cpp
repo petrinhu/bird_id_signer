@@ -29,15 +29,14 @@
 // --- NOTAS (ver relatório, ACHADOS) ----------------------------------------
 //  * O FakeHttpClient captura extra_headers (Call::headers, S13) e o stop_token
 //    (Call::stop, Q5b) de cada chamada — então a string exata do header
-//    Authorization É asserível (ver CessSessionAuth) e a (não-)propagação do
+//    Authorization É asserível (ver CessSessionAuth) e a propagação do
 //    stop_token também (ver CessStopTokenPropagation, abaixo).
-//  * ACHADO de produto (Q5b): a interface ICessGateway não recebe stop_token em
-//    nenhum método; o CessGateway chama http_->post_json/get/... SEM repassar
-//    stop (usa o default {}). Logo o cancelamento cooperativo do orquestrador
-//    NÃO chega à transferência HTTP em curso DENTRO de uma etapa do gateway — só
-//    é observado ENTRE etapas (SignOrchestrator::is_cancelled). O teste de
-//    caracterização abaixo TRAVA esse estado atual (stop_possible()==false) para
-//    que conectar o token aos gateways no futuro seja uma mudança VISÍVEL.
+//  * S15 (completa o ADR-004): a interface ICessGateway recebe std::stop_token
+//    como ÚLTIMO parâmetro (defaulted) em cada método de rede; o CessGateway o
+//    repassa ao IHttpClient (http_->post_json/get/post_multipart). Logo o
+//    cancelamento cooperativo do orquestrador chega à transferência HTTP em curso
+//    DENTRO de uma etapa (não só ENTRE etapas). Os testes CessStopTokenPropagation
+//    abaixo asseveram a propagação POSITIVA (antes travavam o estado "não repassa").
 //
 // Segredos são pseudo-valores inline (Allowlist 4 do gitleaks, tests/*_test.cpp).
 
@@ -52,9 +51,10 @@
 #include <iterator>  // std::istreambuf_iterator (leitura binária nos testes C6)
 #include <memory>
 #include <optional>
-#include <stop_token>  // caracterização da (não-)propagação do stop_token (Q5b)
+#include <stop_token>  // propagação do stop_token ponta-a-ponta (S15/ADR-004)
 #include <string>
 #include <string_view>
+#include <system_error>  // std::error_code (limpeza de arquivos nos testes S15)
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -2521,34 +2521,127 @@ TEST(CessSessionAuth, HeaderEscolhidoSeAplicaATodosOsMetodosCess) {
 }
 
 // ===========================================================================
-// Caracterização (Q5b / ACHADO-Q2-FAKE-1): (não-)propagação do stop_token
+// Propagação do stop_token ponta-a-ponta (S15 / completa o ADR-004)
 // ===========================================================================
 //
-// O FakeHttpClient agora captura o stop_token recebido (Call::stop). Isto TORNA
-// o fake um instrumento capaz de provar a propagação do cancelamento cooperativo
-// ponta-a-ponta (ADR-004). PORÉM, hoje o CessGateway NÃO recebe stop_token na sua
-// interface pública (ICessGateway) e chama http_->...(url, body, headers) com o
-// default {}. Este teste TRAVA esse estado: a camada HTTP, vista pelo gateway,
-// recebe um token SEM source (stop_possible()==false). Quando/se o stop_token for
-// cabeado nos gateways (decisão de produto a escalar — ver relatório), este teste
-// PASSA A FALHAR e deve ser promovido para asseverar a propagação POSITIVA
-// (stop_possible()==true e stop_requested() conforme o source). É um guard que
-// transforma a dívida arquitetural em mudança visível, não silenciosa.
-TEST(CessStopTokenPropagation, GatewayHojeNaoRepassaStopTokenAoHttp) {
+// O FakeHttpClient captura o stop_token recebido (Call::stop). O CessGateway agora
+// recebe o std::stop_token como ÚLTIMO parâmetro (defaulted) em cada método de rede
+// e o REPASSA ao IHttpClient (http_->get/post_json/post_multipart). Isto fecha o
+// cancelamento cooperativo do ADR-004 DENTRO de uma etapa: uma transferência HTTP
+// em curso é abortável pelo mesmo stop_source que o orquestrador segura.
+//
+// Estes testes promovem a antiga caracterização (que TRAVAVA o estado "não
+// repassa") para a ASSERÇÃO POSITIVA: o token que o chamador passa ao gateway é o
+// MESMO que chega à camada HTTP (stop_possible() distingue "propagado" do default
+// {}; stop_requested() reflete o source).
+TEST(CessStopTokenPropagation, CreateTransactionRepassaStopTokenAoHttp) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kCreateBody});
+    std::stop_source src;  // associado, NÃO sinalizado
+
+    // act — o stop_token é o último parâmetro de create_transaction
+    auto res = h.gateway.create_transaction(make_pdf_request(), src.get_token());
+
+    // assert — a chamada HTTP recebeu o token DESTE source (não o default {})
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_TRUE(call.stop_possible())
+        << "o stop_token do chamador deve chegar à camada HTTP (ADR-004)";
+    EXPECT_FALSE(call.stop_requested()) << "o source ainda não foi sinalizado";
+}
+
+TEST(CessStopTokenPropagation, StopJaSinalizadoChegaSinalizadoAoHttp) {
+    // O token compartilha o estado do source: se já foi pedido stop, a camada HTTP
+    // o vê sinalizado (é o que a XFERINFOFUNCTION usa para abortar — ADR-004).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kCreateBody});
+    std::stop_source src;
+    src.request_stop();  // já cancelado
+
+    // act
+    auto res = h.gateway.create_transaction(make_pdf_request(), src.get_token());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    EXPECT_TRUE(h.http->calls().front().stop_possible());
+    EXPECT_TRUE(h.http->calls().front().stop_requested())
+        << "stop pedido no source deve ser visível na camada HTTP";
+}
+
+TEST(CessStopTokenPropagation, DefaultSemStopContinuaSemSource) {
+    // Contraprova: chamada SEM stop_token (default {} do contrato) NÃO tem source
+    // associado — distingue "propagado" de "default" e prova que o param é opcional
+    // (call-sites antigos seguem compilando e sem cancelamento, como antes).
     // arrange
     Harness h;
     h.http->push_response(HttpResponse{201, kCreateBody});
 
-    // act — não existe parâmetro de stop_token em create_transaction (ICessGateway)
+    // act — sem passar stop_token
     auto res = h.gateway.create_transaction(make_pdf_request());
 
-    // assert — a chamada HTTP saiu com o default {} (sem source associado)
+    // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
     ASSERT_EQ(h.http->calls().size(), 1u);
     EXPECT_FALSE(h.http->calls().front().stop_possible())
-        << "ESTADO ATUAL: o gateway não cabeia o stop_token do orquestrador até a "
-           "camada HTTP. Se este EXPECT falhar, o token passou a ser propagado — "
-           "promova o teste para asseverar a propagação positiva (ADR-004).";
+        << "sem stop_token, a camada HTTP recebe o default {} (sem source)";
+}
+
+// Cada método de rede do gateway repassa o token. Exercita a família inteira (não
+// só create_transaction) para travar a propagação em todos os verbos do pipeline.
+TEST(CessStopTokenPropagation, GetTransactionRepassaStopTokenAoHttp) {
+    Harness h;
+    h.http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+    std::stop_source src;
+
+    auto res = h.gateway.get_transaction(kTcn, src.get_token());
+
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    EXPECT_TRUE(h.http->calls().front().stop_possible())
+        << "get_transaction (C3, GET) deve repassar o stop_token";
+}
+
+TEST(CessStopTokenPropagation, UploadDocumentRepassaStopTokenAoHttp) {
+    Harness h;
+    // arquivo real mínimo p/ passar a validação de borda do upload (C2).
+    const auto tmp = std::filesystem::temp_directory_path() /
+                     "bids_s15_upload_propagation.bin";
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << "conteudo";
+    }
+    h.http->push_response(HttpResponse{201, R"({"tcn":"x","eot":true})"});
+    std::stop_source src;
+
+    auto res = h.gateway.upload_document(kTcn, tmp.string(), "default",
+                                         src.get_token());
+
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);  // best-effort
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_MULTIPART");
+    EXPECT_TRUE(call.stop_possible())
+        << "upload_document (C2, multipart) deve repassar o stop_token";
+}
+
+TEST(CessStopTokenPropagation, RevokeSessionRepassaStopTokenAoHttp) {
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({"revoked":true})"});
+    std::stop_source src;
+
+    auto res = h.gateway.revoke_session(
+        SecureString{std::string_view{"pseudo-token"}}, src.get_token());
+
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    EXPECT_TRUE(h.http->calls().front().stop_possible())
+        << "revoke_session (POST) deve repassar o stop_token";
 }
 
 }  // namespace
