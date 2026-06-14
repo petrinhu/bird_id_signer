@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// G2 — Lógica pura extraída da LoginView (Front), testável sem GTK.
+//
+// A LoginView é gtkmm/libadwaita e não é compilada como lib (vai direto no
+// executável), logo não é linkável pelos testes. As duas decisões puras que ela
+// toma foram destacadas para src/ui/login_logic.h (header-only, namespace
+// bids::ui), preservando o comportamento EXATO do anonymous namespace original:
+//
+//   - resolve_credential(store, key, fallback): override do usuário no keyring
+//     tem prioridade; ausente/vazio recai no default embarcado (ADR-006). Cuida
+//     tanto de client_id (não-secreto) quanto de client_secret (SEGREDO) — a
+//     função apenas devolve a string; quem zera/protege é o chamador.
+//   - is_pending_status(code): true enquanto o polling do QR/Push está pendente
+//     (202/401/428/0), false em aprovação (200) ou falha terminal (404/500/...).
+//
+// Test double: FakeSecretStore (F4b), em memória, sem D-Bus.
+
+#include "ui/login_logic.h"
+
+#include <optional>
+#include <string>
+
+#include <gtest/gtest.h>
+
+#include "core/interfaces/i_secret_store.h"
+#include "platform/test_doubles/fake_secret_store.h"
+
+namespace {
+
+using bids::core::ISecretStore;
+using bids::core::SecretError;
+using bids::core::SecretErrorKind;
+using bids::platform::test_doubles::FakeSecretStore;
+using bids::ui::is_pending_status;
+using bids::ui::resolve_credential;
+
+// ===========================================================================
+// is_pending_status — semântica de polling do QR/Push
+// ===========================================================================
+//
+// Contrato observável (LoginView::run_qr_polling): enquanto pendente, o gateway
+// sinaliza com status "ainda aguardando"; só aí o worker continua o loop. Em
+// aprovação (200) ou falha terminal, o polling encerra.
+
+TEST(IsPendingStatus, Status202Accepted_EhPendente) {
+    EXPECT_TRUE(is_pending_status(202));
+}
+
+TEST(IsPendingStatus, Status401_EhPendente_AlgunsServidoresBirdIdAntesDaAprovacao) {
+    EXPECT_TRUE(is_pending_status(401));
+}
+
+TEST(IsPendingStatus, Status428PreconditionRequired_EhPendente) {
+    EXPECT_TRUE(is_pending_status(428));
+}
+
+TEST(IsPendingStatus, StatusZero_PreTransporteTransitorio_EhPendente) {
+    // 0 = falha de rede antes da resposta HTTP (rede instável); NÃO é terminal —
+    // o polling deve insistir.
+    EXPECT_TRUE(is_pending_status(0));
+}
+
+TEST(IsPendingStatus, Status200OK_NaoEhPendente_EhAprovacao) {
+    // Aprovação encerra o loop; tratá-la como pendente faria o polling nunca sair.
+    EXPECT_FALSE(is_pending_status(200));
+}
+
+TEST(IsPendingStatus, Status404NotFound_NaoEhPendente_FalhaTerminal) {
+    EXPECT_FALSE(is_pending_status(404));
+}
+
+TEST(IsPendingStatus, Status500InternalServerError_NaoEhPendente_FalhaTerminal) {
+    EXPECT_FALSE(is_pending_status(500));
+}
+
+TEST(IsPendingStatus, OutrosCodigosTerminais_NaoSaoPendentes) {
+    // Defesa do contorno: apenas o conjunto {0,202,401,428} é pendente; qualquer
+    // outro 2xx/4xx/5xx é desfecho terminal.
+    EXPECT_FALSE(is_pending_status(201));
+    EXPECT_FALSE(is_pending_status(204));
+    EXPECT_FALSE(is_pending_status(400));
+    EXPECT_FALSE(is_pending_status(403));
+    EXPECT_FALSE(is_pending_status(429));  // vizinho de 428: NÃO é pendente
+    EXPECT_FALSE(is_pending_status(503));
+}
+
+// ===========================================================================
+// resolve_credential — prioridade keyring > default embarcado
+// ===========================================================================
+
+TEST(ResolveCredential, KeyringComValor_RetornaOValorDoKeyring) {
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_id", "id-do-usuario-123").has_value());
+
+    EXPECT_EQ(resolve_credential(&store, "client_id", "fallback-embarcado"),
+              "id-do-usuario-123");
+}
+
+TEST(ResolveCredential, KeyringMiss_NotFound_RecaiNoFallbackEmbarcado) {
+    FakeSecretStore store;  // nada gravado → read() devolve NotFound
+
+    EXPECT_EQ(resolve_credential(&store, "client_id", "fallback-embarcado"),
+              "fallback-embarcado");
+}
+
+TEST(ResolveCredential, KeyringComStringVazia_RecaiNoFallback) {
+    // Valor presente porém vazio NÃO conta como override: o `!val->empty()` do
+    // contrato força o fallback (do contrário o app entraria "configurado" com
+    // credencial em branco — ADR-006).
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_id", "").has_value());
+
+    EXPECT_EQ(resolve_credential(&store, "client_id", "fallback-embarcado"),
+              "fallback-embarcado");
+}
+
+TEST(ResolveCredential, StoreNulo_RetornaOFallback) {
+    // Sem store injetado (placeholder/testes), resta o default embarcado.
+    EXPECT_EQ(resolve_credential(nullptr, "client_id", "fallback-embarcado"),
+              "fallback-embarcado");
+}
+
+TEST(ResolveCredential, FallbackVazioComKeyringMiss_RetornaStringVazia) {
+    // É exatamente o estado "Aplicativo não configurado": sem override e sem
+    // default embarcado (kDefaultClientId == "") → vazio → has_credentials()=false.
+    FakeSecretStore store;
+
+    EXPECT_EQ(resolve_credential(&store, "client_id", ""), "");
+}
+
+TEST(ResolveCredential, FallbackNulptr_RetornaStringVazia_SemUB) {
+    // O chamador pode passar fallback nullptr; a função não deve construir
+    // std::string a partir de ponteiro nulo.
+    FakeSecretStore store;
+
+    EXPECT_EQ(resolve_credential(&store, "client_id", nullptr), "");
+}
+
+TEST(ResolveCredential, ClientSecret_KeyringTemPrioridadeSobreDefault) {
+    // O caminho do SEGREDO usa exatamente a mesma resolução; aqui só garantimos
+    // a prioridade. (O zeramento do segredo é responsabilidade do chamador, não
+    // testável nesta função pura.)
+    FakeSecretStore store;
+    ASSERT_TRUE(store.write("client_secret", "secret-do-usuario").has_value());
+
+    EXPECT_EQ(resolve_credential(&store, "client_secret", "secret-embarcado"),
+              "secret-do-usuario");
+}
+
+}  // namespace

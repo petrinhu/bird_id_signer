@@ -19,6 +19,9 @@
 #                                 segredo, SignFlowResult (ADR-001/006).
 #   sign_orchestrator_test.cpp  — F3/F4: esqueleto + etapa de auth da SAGA do I1
 #                                 (Mid), com fakes (F4b) e FakeClock — sem rede.
+#   login_logic_test.cpp        — G2: lógica pura da LoginView (Front) extraída
+#                                 p/ ui/login_logic.h — resolve_credential +
+#                                 is_pending_status, via FakeSecretStore (F4b).
 #
 # Linka as libs por camada que estão sob teste:
 #   bird_id_signer_shared    → SecureString.
@@ -43,6 +46,7 @@ add_executable(bird_id_signer_tests
     sign_flow_contracts_test.cpp
     sign_orchestrator_test.cpp
     sign_flow_runner_test.cpp
+    login_logic_test.cpp
 )
 
 target_link_libraries(bird_id_signer_tests PRIVATE

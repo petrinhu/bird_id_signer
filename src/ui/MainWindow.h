@@ -74,8 +74,13 @@ private:
     void setup_header_bar(GtkWidget* toolbar_view);
     void setup_view_stack(GtkWidget* toolbar_view);
 
-    // Callback do botão "Configurações": apresenta o SettingsDialog (G3).
-    // Estático (assinatura GCallback) e membro para acessar m_window/m_store.
+    // Abre o SettingsDialog (G3) modal sobre a janela. Chamado tanto pelo botão
+    // "Configurações" do header quanto pelo callback "Abrir Configurações" da
+    // LoginView (tela "Aplicativo não configurado") — fonte única (DRY).
+    void open_settings();
+
+    // Callback do botão "Configurações" (assinatura GCallback): trampolim para
+    // open_settings(). Estático para casar com g_signal_connect.
     static void on_settings_clicked(GtkButton* btn, gpointer data);
 
     // G8 — indicador de sessão e logout.

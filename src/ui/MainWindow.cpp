@@ -109,19 +109,20 @@ void MainWindow::setup_header_bar(GtkWidget* toolbar_view) {
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
 }
 
-// static
-void MainWindow::on_settings_clicked(GtkButton* /*btn*/, gpointer data) {
-    auto* self = static_cast<MainWindow*>(data);
-
+void MainWindow::open_settings() {
     // O SettingsDialog é criado on-demand e apresentado modal. present() é
     // assíncrono (a libadwaita só fecha o diálogo depois), então o objeto C++
     // precisa sobreviver ao retorno desta função: um static local lhe dá
     // lifetime de processo. Reabrir substitui a instância anterior (o diálogo
     // antigo já foi fechado), evitando vazamento.
     static std::unique_ptr<ui::SettingsDialog> dlg;
-    dlg = std::make_unique<ui::SettingsDialog>(GTK_WINDOW(self->m_window),
-                                               self->m_store);
+    dlg = std::make_unique<ui::SettingsDialog>(GTK_WINDOW(m_window), m_store);
     dlg->present();
+}
+
+// static
+void MainWindow::on_settings_clicked(GtkButton* /*btn*/, gpointer data) {
+    static_cast<MainWindow*>(data)->open_settings();
 }
 
 void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
@@ -135,6 +136,10 @@ void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
             // Re-lê o token do keyring, atualiza o badge e navega (G8).
             check_session_on_startup();
         });
+        // Tela "Aplicativo não configurado": o botão "Abrir Configurações" leva
+        // ao mesmo SettingsDialog do header (G3). Sem este wiring, o botão fica
+        // inerte (a LoginView só o habilita quando há callback).
+        m_login_view->set_on_open_settings([this]() { open_settings(); });
         adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
                                  m_login_view->widget(), kViewLoginName);
     } else {

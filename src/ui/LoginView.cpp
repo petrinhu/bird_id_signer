@@ -10,6 +10,7 @@
 #include "platform/app_credentials.h"
 #include "platform/redactor.h"
 #include "shared/secure_string.h"
+#include "ui/login_logic.h"
 
 namespace ui {
 
@@ -47,27 +48,9 @@ void wipe(std::string& s) {
     s.clear();
 }
 
-// Resolve a credencial efetiva: o override do usuário no keyring tem prioridade;
-// se ausente/vazio, recai sobre o default embarcado do app (vazio até o
-// desenvolvedor registrar a aplicação em developers.birdid.com.br).
-std::string resolve_credential(bids::core::ISecretStore* store, const char* key,
-                               const char* fallback) {
-    if (store) {
-        if (auto val = store->read(key); val && !val->empty()) {
-            return std::move(*val);
-        }
-    }
-    return fallback ? std::string(fallback) : std::string{};
-}
-
-// O polling do QR é aprovado quando poll_push_token devolve um PollPushResponse.
-// Enquanto pendente, o gateway sinaliza com ApiError de status "ainda aguardando"
-// (202 Accepted; alguns servidores Bird-ID respondem 401/428 antes da aprovação).
-// Qualquer outro status é falha terminal (expirado/rejeitado).
-bool is_pending_status(int status_code) {
-    return status_code == 202 || status_code == 401 || status_code == 428 ||
-           status_code == 0;  // 0 = pré-transporte transitório (rede instável)
-}
+// resolve_credential e is_pending_status foram movidos para ui/login_logic.h
+// (header-only, namespace bids::ui) para serem testáveis sem GTK — ver
+// tests/login_logic_test.cpp. Esta unidade os consome via bids::ui::.
 
 }  // namespace
 
@@ -167,9 +150,9 @@ void LoginView::build_widget() {
 }
 
 bool LoginView::has_credentials() const {
-    const std::string id =
-        resolve_credential(m_store, "client_id", bids::platform::kDefaultClientId);
-    const std::string secret = resolve_credential(
+    const std::string id = bids::ui::resolve_credential(
+        m_store, "client_id", bids::platform::kDefaultClientId);
+    const std::string secret = bids::ui::resolve_credential(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
     return !id.empty() && !secret.empty();
 }
@@ -423,9 +406,9 @@ void LoginView::start_otp_login() {
     // em que o segredo vive no widget tree.
     gtk_editable_set_text(GTK_EDITABLE(m_otp_row), "");
 
-    std::string client_id =
-        resolve_credential(m_store, "client_id", bids::platform::kDefaultClientId);
-    std::string client_secret = resolve_credential(
+    std::string client_id = bids::ui::resolve_credential(
+        m_store, "client_id", bids::platform::kDefaultClientId);
+    std::string client_secret = bids::ui::resolve_credential(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
 
     if (client_id.empty() || client_secret.empty()) {
@@ -488,9 +471,9 @@ void LoginView::enter_qr_mode() {
     // re-emite o desafio se expirado. Desabilita-o durante a espera ativa.
     gtk_widget_set_visible(m_login_btn, FALSE);
 
-    std::string client_id =
-        resolve_credential(m_store, "client_id", bids::platform::kDefaultClientId);
-    std::string client_secret = resolve_credential(
+    std::string client_id = bids::ui::resolve_credential(
+        m_store, "client_id", bids::platform::kDefaultClientId);
+    std::string client_secret = bids::ui::resolve_credential(
         m_store, "client_secret", bids::platform::kDefaultClientSecret);
 
     if (client_id.empty() || client_secret.empty()) {
@@ -570,7 +553,7 @@ void LoginView::run_qr_polling(std::stop_token st, std::string short_token) {
         }
 
         const auto& err = polled.error();
-        if (!is_pending_status(err.status_code)) {
+        if (!bids::ui::is_pending_status(err.status_code)) {
             post_outcome(Outcome::kAuthError,
                          bids::platform::Redactor::sanitize(err.message));
             return;
