@@ -2,19 +2,26 @@
 //
 // A3 — CessGateway (Foundation / ADR-001, ADR-006). Ver cess_gateway.h.
 //
-// W5: infraestrutura de auth (Bearer/VCSchema/Basic), revoke_session() e stubs
-// 501 para os 5 métodos restantes (create/upload/get/join/download → C1-C6).
+// Pipeline CESS completo: revoke_session, create_transaction (C1), upload_document
+// (C2), get_transaction (C3), join_signature (C5) e download_document (C6 — GET do
+// documento assinado + anti path-traversal CWE-22/S5 + escrita atômica 0600).
 
 #include "platform/cess_gateway.h"
 
+#include <sys/stat.h>  // S_IRUSR, S_IWUSR, fchmod
+#include <unistd.h>    // write, fsync, close, ssize_t
+
 #include <array>
+#include <cerrno>      // errno, EINTR
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>     // mkstemp
 #include <filesystem>
 #include <span>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>      // buffer mutável do template do mkstemp
 
 #include <nlohmann/json.hpp>
 
@@ -97,6 +104,23 @@ document_type_string(bids::core::DocumentType type) noexcept {
     using bids::core::DocumentType;
     return type == DocumentType::PdfSignature || type == DocumentType::PAdES;
 }
+
+// Scope guard mínimo (RAII) p/ a escrita atômica (C6 write_file_atomic): roda a
+// função `fn` no destrutor, salvo se desarmado. Sem std::function (sem alocação);
+// `fn` deve ser noexcept (a limpeza nunca lança em destrutor). Não-copiável.
+template <class F>
+class ScopeGuard {
+public:
+    explicit ScopeGuard(F fn) noexcept : fn_(std::move(fn)) {}
+    ~ScopeGuard() { fn_(); }
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(ScopeGuard&&) = delete;
+    ScopeGuard& operator=(ScopeGuard&&) = delete;
+
+private:
+    F fn_;
+};
 
 }  // namespace
 
@@ -182,13 +206,6 @@ CessError CessGateway::local_error(std::string_view context,
     std::string msg =
         "CESS " + std::string(context) + ": " + std::string(reason);
     return CessError{0, Redactor::sanitize(msg), {}};
-}
-
-CessError CessGateway::not_implemented(std::string_view method) {
-    return CessError{501,
-                     "CessGateway::" + std::string(method) +
-                         " not yet implemented (W5 stub)",
-                     {}};
 }
 
 // ---------------------------------------------------------------------------
@@ -837,17 +854,340 @@ CessGateway::join_signature(std::string_view tcn,
 }
 
 // ---------------------------------------------------------------------------
-// Stubs — implementados em C6 (wave seguinte). Cada um falha cedo com 501.
+// validate_dest_path — anti path-traversal (CWE-22 / S5)  (C6)
 // ---------------------------------------------------------------------------
+//
+// MODELO DE DEFESA (ver relatório/DECISÃO; é o que TODO.md/S5 prescrevem:
+// "basename + sanitização + realpath contido no destino"). A assinatura de
+// download_document recebe só o dest_path final (a interface está travada — não
+// dá p/ separar "base confiável" de "nome não-confiável"). VETOR DE AMEAÇA real
+// (fluxo I1): o chamador monta dest_path = <diretório que o app escolheu> /
+// <original_file_name vindo do CESS>. O atacante controla APENAS o basename
+// (original_file_name); ele NÃO cria symlinks arbitrários no FS da vítima (isso
+// já seria execução local, fora do escopo do CWE-22 aqui). Defesa proporcional,
+// em três camadas, fail-secure:
+//
+//   (1) basename puro — barra o ataque ANTES de tocar o FS. O último componente
+//       não pode ser vazio, ".", ".." nem conter separador. Neutraliza
+//       "../../etc/passwd" embutido como original_file_name (defesa PRIMÁRIA).
+//   (2) sem ".." no caminho cru — nenhum componente do dest_path pode ser ".."
+//       (defense-in-depth: um destino legítimo montado por código confiável não
+//       precisa de "..". Pega subida relativa em qualquer posição, inclusive no
+//       caminho de diretório, que a camada 1 sozinha não cobre).
+//   (3) anti-symlink + contenção canônica NÃO-CIRCULAR:
+//       (3a) o destino não pode JÁ existir como symlink — um download grava
+//            arquivo novo; um symlink no basename seria seguido p/ um alvo
+//            arbitrário (inclusive dangling, p/ ataque TOCTOU). Rejeita.
+//       (3b) âncora = weakly_canonical(parent); o alvo é recomposto como
+//            (canon_parent / basename) e re-canonicalizado — sem desviar a
+//            âncora (o pai não passa pelo basename). O alvo canônico deve
+//            descender do pai canônico (lexically_relative não começa com "..").
+//
+// LIMITAÇÃO CONHECIDA (ver relatório/ACHADO): um symlink NO DIRETÓRIO-PAI que
+// aponte p/ fora não é detectável de forma não-circular sem uma base de confiança
+// externa — o que exigiria evoluir a API p/ receber base+nome separadamente
+// (decisão de produto p/ o líder supremo; I1).
+//
+// Em qualquer violação devolve CessError local (status 0) — o chamador NÃO emite
+// HTTP nem grava. NUNCA logamos o path (pode conter PII de nome de paciente);
+// quem loga metadados (tcn/doc_id) é o chamador.
+std::expected<std::filesystem::path, CessError>
+CessGateway::validate_dest_path(std::string_view dest_path) {
+    namespace fs = std::filesystem;
 
-std::expected<void, CessError>
-CessGateway::download_document(std::string_view /*tcn*/,
-                               int /*doc_id*/,
-                               std::string_view /*dest_path*/) {
-    if (logger_) {
-        logger_->warn("download_document: não implementado em W5 — vem em C1-C6");
+    if (dest_path.empty()) {
+        return std::unexpected(
+            local_error("download_document", "caminho de destino vazio"));
     }
-    return std::unexpected(not_implemented("download_document"));
+
+    const fs::path requested{dest_path};
+
+    // --- Camada 1: basename puro --------------------------------------------
+    // filename() é o último componente. Rejeita vazio (ex.: termina em '/'), "."
+    // e "..". Um separador não sobrevive a filename() (ele já isola o último
+    // segmento), mas checamos defensivamente que o filename reconstituído não
+    // reintroduz separador (paranoia barata, fail-secure).
+    const fs::path leaf = requested.filename();
+    const std::string leaf_str = leaf.string();
+    if (leaf_str.empty() || leaf_str == "." || leaf_str == "..") {
+        return std::unexpected(local_error(
+            "download_document", "nome de arquivo de destino inválido"));
+    }
+    if (leaf_str.find('/') != std::string::npos ||
+        leaf_str.find('\\') != std::string::npos) {
+        return std::unexpected(local_error(
+            "download_document", "nome de arquivo de destino contém separador"));
+    }
+
+    // --- Camada 2: sem ".." em nenhum componente do caminho cru -------------
+    for (const auto& comp : requested) {
+        if (comp == "..") {
+            return std::unexpected(local_error(
+                "download_document",
+                "caminho de destino contém componente de subida ('..')"));
+        }
+    }
+
+    // --- Camada 3a: destino não pode ser symlink/diretório pré-existente ----
+    // Um download GRAVA UM ARQUIVO NOVO (ou sobrescreve um regular). symlink_status
+    // NÃO segue o link, então:
+    //   - symlink pré-existente no basename → rejeita (seguiria p/ alvo arbitrário,
+    //     inclusive dangling — ataque TOCTOU; fail-secure);
+    //   - diretório (ou outro não-regular) pré-existente → rejeita cedo (não dá p/
+    //     gravar arquivo ali; evita baixar PII p/ um rename que falharia).
+    // Inexistente é o caso normal (vamos criar) e segue adiante.
+    {
+        std::error_code lec;
+        const auto st = fs::symlink_status(requested, lec);
+        if (!lec && fs::exists(st)) {
+            if (fs::is_symlink(st)) {
+                return std::unexpected(local_error(
+                    "download_document",
+                    "caminho de destino é um link simbólico"));
+            }
+            if (!fs::is_regular_file(st)) {
+                return std::unexpected(local_error(
+                    "download_document",
+                    "caminho de destino existe e não é um arquivo regular"));
+            }
+        }
+    }
+
+    // O diretório-pai do destino. Sem pai explícito (ex.: "arquivo.pdf"
+    // relativo), assume o diretório corrente.
+    fs::path parent = requested.parent_path();
+    if (parent.empty()) {
+        parent = fs::path(".");
+    }
+
+    // --- Camada 3b: contenção canônica (não-circular) -----------------------
+    // weakly_canonical não exige que o alvo exista (ele ainda vai ser criado),
+    // mas resolve a parte existente — incluindo symlinks. Usa a sobrecarga com
+    // error_code para NUNCA lançar. A âncora é o PAI canônico; o alvo é recomposto
+    // a partir dela com o basename validado e re-canonicalizado, de modo que um
+    // symlink no basename seja resolvido SEM desviar a âncora.
+    std::error_code ec;
+    const fs::path canon_parent = fs::weakly_canonical(parent, ec);
+    if (ec || canon_parent.empty()) {
+        return std::unexpected(local_error(
+            "download_document",
+            "não foi possível resolver o diretório de destino"));
+    }
+
+    // O diretório-pai precisa EXISTIR e ser um diretório — fail-fast na borda:
+    // sem onde gravar, recusamos ANTES do HTTP (não baixamos PII médica p/ um
+    // destino impossível). is_directory segue symlink, mas a camada 3a já barrou
+    // symlink no basename e a camada 2 barrou "..": o pai aqui é um diretório
+    // real do caminho que o app montou.
+    if (!fs::is_directory(canon_parent, ec)) {
+        return std::unexpected(local_error(
+            "download_document", "diretório de destino inexistente"));
+    }
+
+    // Não-const: é o valor de retorno (permite move em vez de cópia ao sair).
+    fs::path canon_target = fs::weakly_canonical(canon_parent / leaf, ec);
+    if (ec || canon_target.empty()) {
+        return std::unexpected(local_error(
+            "download_document",
+            "não foi possível resolver o caminho de destino"));
+    }
+
+    // O alvo canônico tem de ser descendente do pai canônico: a relação léxica
+    // entre eles não pode "subir" (começar com "..") nem ser vazia.
+    const fs::path rel = canon_target.lexically_relative(canon_parent);
+    if (rel.empty() || *rel.begin() == "..") {
+        return std::unexpected(local_error(
+            "download_document",
+            "caminho de destino escapa do diretório pretendido"));
+    }
+
+    return canon_target;
+}
+
+// ---------------------------------------------------------------------------
+// write_file_atomic — escrita atômica + permissões restritas  (C6)
+// ---------------------------------------------------------------------------
+//
+// Grava `bytes` em `dest` de forma atômica: cria um arquivo temporário ÚNICO no
+// MESMO diretório (mkstemp — sem race de nome), garante 0600 (PII médica:
+// documento assinado com CPF/nome), escreve, fsync (durabilidade do conteúdo) e
+// faz rename atômico por cima do destino. Em qualquer falha após criar o
+// temporário, ele é removido — NUNCA deixa arquivo parcial nem temp órfão.
+//
+// rename(2) é atômico dentro do mesmo filesystem (o temp e o destino estão no
+// mesmo diretório, logo no mesmo FS); um leitor concorrente vê ou o conteúdo
+// antigo, ou o novo completo — nunca um meio-termo.
+std::expected<void, CessError>
+CessGateway::write_file_atomic(const std::filesystem::path& dest,
+                               const std::string& bytes) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = dest.parent_path().empty()
+                             ? fs::path(".")
+                             : dest.parent_path();
+
+    // Template do temp no MESMO diretório. O prefixo com '.' o mantém discreto;
+    // o sufixo XXXXXX é substituído pelo mkstemp por caracteres únicos.
+    const fs::path tmpl = dir / ".bids_download_XXXXXX";
+    std::string tmpl_str = tmpl.string();
+    // mkstemp exige um buffer mutável terminando em "XXXXXX".
+    std::vector<char> tmpl_buf(tmpl_str.begin(), tmpl_str.end());
+    tmpl_buf.push_back('\0');
+
+    const int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        // Diretório inexistente/sem permissão/destino-é-diretório caem aqui (o
+        // pai não existe ou não é gravável). Falha local, nada gravado.
+        return std::unexpected(local_error(
+            "download_document", "não foi possível criar arquivo temporário"));
+    }
+    const fs::path tmp_path{std::string(tmpl_buf.data())};
+
+    // RAII de limpeza: se sairmos por erro (qualquer return abaixo), fecha o fd
+    // (se ainda aberto) e remove o temporário — NUNCA deixa parcial nem órfão.
+    // disarmed=true no sucesso desliga a limpeza (o temp já virou o destino). O
+    // scope guard é um lambda capturado por um Guard genérico (sem std::function,
+    // sem alocação). O lambda é noexcept: a limpeza nunca lança no destrutor.
+    int fd_open = fd;
+    bool disarmed = false;
+    auto cleanup = [&]() noexcept {
+        if (disarmed) {
+            return;
+        }
+        if (fd_open >= 0) {
+            ::close(fd_open);
+            fd_open = -1;
+        }
+        std::error_code rm_ec;
+        fs::remove(tmp_path, rm_ec);  // best-effort
+    };
+    ScopeGuard guard{cleanup};
+
+    // Permissões 0600 explícitas (independente do umask do processo). mkstemp já
+    // cria com 0600 na maioria dos sistemas, mas não confiamos — fixamos.
+    if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        return std::unexpected(local_error(
+            "download_document", "falha ao ajustar permissões do arquivo"));
+    }
+
+    // Escreve TODOS os bytes (write pode ser parcial — laço até esgotar). n==0
+    // com bytes pendentes é anômalo p/ arquivo regular (POSIX não o prevê); tratá-
+    // lo como erro elimina qualquer chance de laço infinito (defense-in-depth).
+    const char* data = bytes.data();
+    std::size_t remaining = bytes.size();
+    while (remaining > 0) {
+        const ssize_t n = ::write(fd, data, remaining);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;  // interrompido por sinal: tenta de novo
+            }
+            return std::unexpected(local_error(
+                "download_document", "falha ao gravar o arquivo em disco"));
+        }
+        if (n == 0) {
+            return std::unexpected(local_error(
+                "download_document", "escrita em disco não progrediu"));
+        }
+        data += n;
+        remaining -= static_cast<std::size_t>(n);
+    }
+
+    // fsync: garante o conteúdo no disco ANTES do rename (durabilidade).
+    if (::fsync(fd) != 0) {
+        return std::unexpected(local_error(
+            "download_document", "falha ao sincronizar o arquivo em disco"));
+    }
+    if (::close(fd) != 0) {
+        fd_open = -1;  // já fechado (ou tentado); evita double-close no cleanup
+        return std::unexpected(local_error(
+            "download_document", "falha ao fechar o arquivo em disco"));
+    }
+    fd_open = -1;  // fd consumido com sucesso
+
+    // rename atômico por cima do destino. std::filesystem::rename com error_code
+    // não lança; em falha, o cleanup ainda remove o temp.
+    std::error_code ren_ec;
+    fs::rename(tmp_path, dest, ren_ec);
+    if (ren_ec) {
+        return std::unexpected(local_error(
+            "download_document", "falha ao mover o arquivo para o destino"));
+    }
+
+    disarmed = true;  // sucesso: NÃO remover (o temp virou o destino)
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// download_document — GET /file-transfer/<tcn>/<doc_id>  (C6)
+// ---------------------------------------------------------------------------
+//
+// Baixa o documento assinado e grava em dest_path. Ordem deliberada:
+//   1) valida dest_path (anti path-traversal) ANTES de qualquer HTTP — um
+//      destino inseguro recusa sem gastar conexão nem tocar a rede (fail-fast);
+//   2) GET /file-transfer/<tcn>/<doc_id> (tolera toda a família 2xx);
+//   3) grava os bytes do body de forma ATÔMICA (temp + rename, 0600).
+// Retorna void: o efeito é o arquivo gravado. ADR-006: NUNCA loga conteúdo nem o
+// path (PII de nome de paciente) — só metadados de contrato (tcn/doc_id/tamanho).
+std::expected<void, CessError>
+CessGateway::download_document(std::string_view tcn, int doc_id,
+                               std::string_view dest_path) {
+    // --- 1) Validação de borda anti path-traversal (ANTES de qualquer HTTP) --
+    auto safe_dest = validate_dest_path(dest_path);
+    if (!safe_dest) {
+        if (logger_) logger_->error(safe_dest.error().message);
+        return std::unexpected(std::move(safe_dest).error());
+    }
+
+    if (logger_) {
+        // tcn é UUID (não-segredo); doc_id é índice de documento (não-PII). O
+        // dest_path/conteúdo NÃO entram no log (path pode revelar nome de
+        // paciente — ADR-006).
+        logger_->info(Redactor::sanitize(
+            "download_document: baixando documento assinado do CESS (tcn=" +
+            std::string(tcn) + ", doc_id=" + std::to_string(doc_id) + ")"));
+    }
+
+    // --- 2) GET /file-transfer/<tcn>/<doc_id> --------------------------------
+    const std::string url =
+        endpoint(base_url_, "/file-transfer/" + std::string(tcn) + "/" +
+                                std::to_string(doc_id));
+
+    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Sem Accept
+    // application/json: a resposta são BYTES binários (PDF/p7s), não JSON.
+    std::array<std::string, 1> headers{bearer_header()};
+
+    auto res = http_->get(url, std::span<const std::string>(headers));
+    if (!res) {
+        CessError err = transport_error(res.error(), "download_document");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        CessError err = http_status_error(resp, "download_document");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // --- 3) Escrita atômica do conteúdo --------------------------------------
+    // O body carrega os bytes crus do arquivo (std::string preserva '\0').
+    auto wrote = write_file_atomic(*safe_dest, resp.body);
+    if (!wrote) {
+        if (logger_) logger_->error(wrote.error().message);
+        return std::unexpected(std::move(wrote).error());
+    }
+
+    if (logger_) {
+        // Metadados de contrato: tcn/doc_id e o TAMANHO gravado (não-PII — só o
+        // número de bytes). O conteúdo e o path NÃO entram no log (ADR-006).
+        logger_->info(Redactor::sanitize(
+            "download_document: documento gravado (tcn=" + std::string(tcn) +
+            ", doc_id=" + std::to_string(doc_id) +
+            ", bytes=" + std::to_string(resp.body.size()) + ")"));
+    }
+
+    return {};
 }
 
 }  // namespace bids::platform

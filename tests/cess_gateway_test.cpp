@@ -1,42 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Q2 — CessGateway (Foundation / A3, C1; ADR-001, ADR-006, ADR-013).
+// CessGateway (Foundation / A3; ADR-001, ADR-006, ADR-013).
 //
 // Exercita a implementação REAL bids::platform::CessGateway sobre o test double
-// FakeHttpClient (sem rede). Cobre o que está IMPLEMENTADO nesta wave:
+// FakeHttpClient (sem rede). Cobre o pipeline CESS COMPLETO:
 //   - create_transaction (C1): monta o JSON da transação com policy AD_RB
 //     (ADR-013), type dinâmico por DocumentType, mode=async,
 //     documents_source=UPLOAD_REFERENCE; signature_settings SOMENTE para PDF/PAdES
 //     e só quando fornecido; parse de tcn/certificate_alias; tolerância 2xx
-//     (200 OU 201 — anomalia do CESS, C3); mapeamento de erro.
+//     (200 OU 201 — anomalia do CESS); mapeamento de erro.
 //   - upload_document (C2): POST multipart /file-transfer/<tcn>/eot/<sig_id>,
 //     campo "document"; parse de eot/executed_mode; tolerância 2xx (200 E 201);
 //     validação de arquivo na borda (existe/regular/legível) e teto de tamanho
 //     (defense-in-depth anti-DoS — recusa SEM chamar HTTP); mapeamento de erro.
+//   - get_transaction (C3): GET /signature-service/<tcn>; extrai prepared_hash;
+//     tolera 2xx (loga o status exato); parse defensivo compartilhado.
+//   - join_signature (C5): POST /join-signature/<tcn>; raw_signature/PEM no corpo
+//     NUNCA no log (ADR-006); resposta SIGNED com result; tolera 2xx.
+//   - download_document (C6): GET /file-transfer/<tcn>/<doc_id>; grava os bytes
+//     (binário com '\0') em disco com escrita ATÔMICA (temp+rename, 0600);
+//     anti path-traversal (CWE-22/S5): basename puro + sem ".." + anti-symlink +
+//     contenção canônica — caminho inseguro recusa SEM HTTP e SEM gravar;
+//     conteúdo/path NUNCA no log (PII médica — ADR-006).
 //   - revoke_session: corpo {"token":...}, sucesso em 2xx, revoked=false → erro.
 //   - auth Bearer: set_access_token / clear_access_token (estado observável via
 //     o despacho das chamadas).
 //
-// --- LIMITES DESTA WAVE (ver relatório, ACHADOS) ---------------------------
-//  * get_transaction / join_signature / download_document seguem STUBS 501
-//    (cess_gateway.cpp). O parse de prepared_hash/tcn do GET fica para C3.
-//    (ACHADO-Q2-CESS-1)
+// --- NOTAS (ver relatório, ACHADOS) ----------------------------------------
 //  * Os schemas de Authorization Basic e VCSchema são helpers PRIVADOS/static
 //    (vcschema_header/basic_header) — não acessíveis de fora e não usados por
-//    nenhum método público ainda. Não há ponto de teste observável; cobrimos o
-//    Bearer (usado por create_transaction/upload_document/revoke_session).
-//    (ACHADO-Q2-CESS-2)
+//    nenhum método público ainda. Cobrimos o Bearer (usado pelos métodos atuais).
 //  * O FakeHttpClient não captura extra_headers — a string exata do header
 //    Authorization não é asserível aqui; validamos o observável (url/método/corpo
-//    /field/file_path e efeito). (ACHADO-Q2-FAKE-1)
+//    /field/file_path e efeito).
 //
 // Segredos são pseudo-valores inline (Allowlist 4 do gitleaks, tests/*_test.cpp).
 
 #include "platform/cess_gateway.h"
 
+#include <unistd.h>  // geteuid (skip do teste de permissão quando root)
+
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>  // std::istreambuf_iterator (leitura binária nos testes C6)
 #include <memory>
 #include <optional>
 #include <string>
@@ -1731,24 +1739,541 @@ TEST(CessJoinSignature, BodyDeErroSanitizadoNaoVazaRawSignatureNemPem) {
 }
 
 // ===========================================================================
-// LIMITES: stub 501 (C6 download) — contrato ATUAL desta wave
+// download_document — GET /file-transfer/<tcn>/<doc_id>  (C6)
 // ===========================================================================
 //
-// download_document ainda não fala com o CESS: retorna CessError{501} ANTES de
-// qualquer HTTP. Travamos o contrato atual (falha cedo, sem rede) para que,
-// quando for implementado (C6), a mudança seja detectada. (ACHADO-Q2-CESS-1)
+// Baixa o documento ASSINADO (bytes binários: PDF/p7s) e grava em disco. O body
+// da HttpResponse carrega os bytes crus (std::string aceita '\0'). Retorna void:
+// o efeito é o arquivo gravado.
+//
+// SEGURANÇA — anti path-traversal (CWE-22, ligado a S5; ver relatório/DECISÃO):
+// dest_path é POTENCIALMENTE PERIGOSO — no fluxo real (I1) seu último componente
+// deriva do original_file_name vindo do CESS (fonte NÃO-confiável). Modelo de
+// defesa adotado (o que TODO.md/S5 prescrevem — "basename + realpath contido"):
+//   (1) basename puro: o último componente do dest_path NÃO pode ser ".."/"."/
+//       vazio nem conter separador de caminho (barra "../../etc/passwd" embutido
+//       no nome ANTES de qualquer toque no FS);
+//   (2) contenção canônica: weakly_canonical(dest_path) deve permanecer DENTRO do
+//       diretório-pai canônico real (captura symlink do pai que aponte p/ fora).
+// Caminho inseguro ⇒ CessError (status 0, falha local) SEM HTTP e SEM gravar.
+//
+// ESCRITA ATÔMICA: grava em arquivo temporário no MESMO diretório + rename
+// (POSIX rename é atômico no mesmo filesystem) — nunca deixa arquivo parcial em
+// falha de I/O. Permissões 0600 (é PII médica: doc assinado com CPF/nome).
+//
+// ADR-006: NUNCA logamos conteúdo nem o path completo (pode conter PII de nome de
+// paciente). Logamos só metadados de contrato: tcn / doc_id / tamanho.
 
-TEST(CessStubsNaoImplementados, DownloadDocumentRetorna501SemChamarHttp) {
+// Fixture: tmpdir único por teste (espelha CessUpload). Helpers p/ ler os bytes
+// gravados (comparação byte-a-byte, inclusive binário com '\0') e contar entradas
+// do diretório (detectar lixo de temporário não-renomeado).
+class CessDownload : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = fs::temp_directory_path() /
+               ("bids_download_test_" +
+                std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+        fs::create_directories(dir_);
+    }
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);  // best-effort; não falha o teste
+    }
+
+    // Lê TODOS os bytes de `p` (binário). Devolve nullopt se não der p/ abrir.
+    [[nodiscard]] static std::optional<std::string> read_bytes(const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) {
+            return std::nullopt;
+        }
+        std::string out((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+        return out;
+    }
+
+    // Conta entradas (arquivos/links/dirs) imediatamente dentro de `d`.
+    [[nodiscard]] static std::size_t count_entries(const fs::path& d) {
+        std::error_code ec;
+        std::size_t n = 0;
+        for (auto it = fs::directory_iterator(d, ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            ++n;
+        }
+        return n;
+    }
+
+    fs::path dir_;
+};
+
+TEST_F(CessDownload, MontaGetParaFileTransferComTcnEDocIdNaUrl) {
+    // URL = /file-transfer/<tcn>/<doc_id>; método GET (idempotente — leitura).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "conteudo-assinado"});
+    const fs::path out = dir_ / "assinado.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 7, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "GET");
+    EXPECT_EQ(call.url,
+              "http://cess.local/file-transfer/" + std::string(kTcn) + "/7");
+}
+
+TEST_F(CessDownload, GravaOsBytesDoBodyExatamenteNoDestino) {
+    // O body é gravado byte-a-byte no dest_path; o conteúdo lido de volta deve
+    // ser idêntico ao body recebido.
+    // arrange
+    Harness h;
+    const std::string payload = "%PDF-1.7\nconteudo do documento assinado\n%%EOF";
+    h.http->push_response(HttpResponse{200, payload});
+    const fs::path out = dir_ / "doc.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value()) << "o arquivo deveria existir";
+    EXPECT_EQ(*written, payload);
+}
+
+TEST_F(CessDownload, GravaConteudoBinarioComBytesNulosFielmente) {
+    // O body pode ser binário (PDF/p7s) com '\0' no meio. std::string preserva os
+    // bytes nulos e a gravação deve ser fiel byte-a-byte (sem truncar no '\0').
+    // arrange
+    Harness h;
+    std::string payload;
+    payload.push_back('\x00');
+    payload.push_back('\x01');
+    payload.append("PDF");
+    payload.push_back('\x00');
+    payload.push_back('\xFF');
+    payload.append("\x00tail", 5);  // inclui o '\0' literal
+    h.http->push_response(HttpResponse{200, payload});
+    const fs::path out = dir_ / "bin.p7s";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(written->size(), payload.size());
+    EXPECT_EQ(*written, payload) << "bytes binários (incl. '\\0') devem ser fiéis";
+}
+
+TEST_F(CessDownload, BodyVazioGravaArquivoVazioComSucesso) {
+    // Um 2xx com body vazio grava um arquivo de 0 bytes (estado válido — quem
+    // interpreta semântica de vazio é o orquestrador). Não é erro de transporte.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, ""});
+    const fs::path out = dir_ / "vazio.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_TRUE(written->empty());
+}
+
+TEST_F(CessDownload, ToleraStatus200ComoSucesso) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "x"});
+    const fs::path out = dir_ / "s200.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
+}
+
+TEST_F(CessDownload, ToleraStatus201ComoSucesso) {
+    // Tolerância 2xx (nota de contrato): o CESS pode responder 201. A escrita deve
+    // ocorrer normalmente.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, "conteudo"});
+    const fs::path out = dir_ / "s201.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "201 deve ser aceito como sucesso (2xx)";
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, "conteudo");
+}
+
+TEST_F(CessDownload, Status404ViraCessErrorComStatusPreservadoSemGravar) {
+    // doc_id/tcn inexpirado/expirado → 4xx. Erro de aplicação com status
+    // preservado; NENHUM arquivo deve ser criado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{404, R"({"error":"not found"})"});
+    const fs::path out = dir_ / "nao_criar.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 404);
+    EXPECT_FALSE(fs::exists(out)) << "erro de status não deve gravar arquivo";
+    EXPECT_EQ(count_entries(dir_), 0u) << "nem mesmo um temporário pode sobrar";
+}
+
+TEST_F(CessDownload, Status500ViraCessErrorComStatusPreservadoSemGravar) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
+    const fs::path out = dir_ / "nao_criar.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+    EXPECT_FALSE(fs::exists(out));
+    EXPECT_EQ(count_entries(dir_), 0u);
+}
+
+TEST_F(CessDownload, HttpErrorDeTransporteViraCessErrorStatusZeroSemGravar) {
+    // Rede indisponível durante o download → CessError pré-aplicação (status 0).
+    // Nada gravado.
+    // arrange
+    Harness h;
+    h.http->push_error(
+        HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
+    const fs::path out = dir_ / "nao_criar.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(res.error().message.empty());
+    EXPECT_FALSE(fs::exists(out));
+    EXPECT_EQ(count_entries(dir_), 0u);
+}
+
+TEST_F(CessDownload, TimeoutDeTransporteViraCessErrorStatusZero) {
+    // ADR-004: timeout de read chega como HttpError{Timeout} → CessError status 0.
+    // arrange
+    Harness h;
+    h.http->push_error(HttpError{HttpErrorKind::Timeout, "estourou", 28});
+    const fs::path out = dir_ / "nao_criar.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(fs::exists(out));
+}
+
+// --- Anti path-traversal (CWE-22) — recusa SEM HTTP e SEM gravar ------------
+
+TEST_F(CessDownload, CaminhoVazioRecusaSemChamarHttp) {
+    // dest_path vazio não tem destino → recusa na borda (fail-fast), status 0.
     // arrange
     Harness h;
 
     // act
-    auto res = h.gateway.download_document(kTcn, 0, "/tmp/out.pdf");
+    auto res = h.gateway.download_document(kTcn, 0, "");
 
     // assert
     ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status_code, 501);
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "caminho vazio não deve emitir HTTP";
+}
+
+TEST_F(CessDownload, BasenameComDotDotRecusaSemChamarHttp) {
+    // CWE-22 clássico: o NOME do arquivo (último componente) é "..". Não é um
+    // basename válido → recusa na borda, sem HTTP, sem gravar.
+    // arrange
+    Harness h;
+    const fs::path attack = dir_ / "..";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, attack.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
     EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessDownload, DestPathComDotDotNoCaminhoRecusaSemChamarHttp) {
+    // O ataque canônico: original_file_name = "../../../../etc/passwd" anexado ao
+    // diretório de saída. A camada 2 (sem ".." em nenhum componente) recusa o
+    // caminho ANTES de tocar o FS — sem HTTP, sem gravar. Independe de o destino
+    // existir: a subida relativa em si já é o sinal.
+    // arrange
+    Harness h;
+    const fs::path attack =
+        dir_ / "sub" / ".." / ".." / ".." / "etc" / "passwd";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, attack.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "destino com '..' não deve emitir HTTP";
+    EXPECT_THAT(res.error().message, HasSubstr(".."));
+}
+
+TEST_F(CessDownload, TrailingSeparadorBasenameVazioRecusaSemChamarHttp) {
+    // Defesa-em-profundidade (camada 1): um dest_path que termina em separador tem
+    // basename vazio (não aponta para um arquivo) → recusa na borda, sem HTTP.
+    // arrange
+    Harness h;
+    const std::string attack = (dir_ / "subdir").string() + "/";  // trailing '/'
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, attack);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessDownload, SymlinkNoBasenameQueEscapaRecusaSemGravarForaDoDestino) {
+    // Vetor REAL plausível: o original_file_name coincide com o nome de um symlink
+    // pré-existente no diretório de saída, apontando p/ fora (ex.: nome_evil ->
+    // /etc/shadow). O destino canônico resolve o symlink do BASENAME p/ fora do
+    // diretório-pai → a contenção canônica (camada 3) recusa. SEM gravar fora.
+    // arrange
+    Harness h;
+    std::error_code ec;
+    const fs::path target_outside = fs::temp_directory_path() /
+        ("bids_symlink_target_" +
+         std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+    const fs::path evil_name = dir_ / "nome_evil";
+    fs::create_symlink(target_outside, evil_name, ec);
+    if (ec) {
+        GTEST_SKIP() << "sem suporte a symlink neste ambiente: " << ec.message();
+    }
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, evil_name.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "symlink do basename que escapa não deve emitir HTTP";
+    EXPECT_FALSE(fs::exists(target_outside))
+        << "nada pode ser gravado no alvo do symlink (fora do diretório)";
+    fs::remove(target_outside, ec);  // limpeza best-effort
+}
+
+TEST_F(CessDownload, DestinoLegitimoEmSubdiretorioExistenteEhAceito) {
+    // Contraprova: um destino legítimo em um subdiretório REAL dentro do
+    // diretório de trabalho (sem ".." nem symlink que escapa) é aceito e gravado.
+    // arrange
+    Harness h;
+    std::error_code ec;
+    fs::create_directories(dir_ / "saida", ec);
+    h.http->push_response(HttpResponse{200, "ok-conteudo"});
+    const fs::path out = dir_ / "saida" / "doc.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, "ok-conteudo");
+}
+
+// --- Falha de escrita em disco / escrita atômica ----------------------------
+
+TEST_F(CessDownload, DiretorioPaiInexistenteRecusaSemChamarHttp) {
+    // O diretório-pai do destino não existe → recusa na BORDA (fail-fast), ANTES
+    // do HTTP: não baixamos PII médica p/ um destino impossível. status 0, nada
+    // criado, e NENHUMA requisição emitida.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "conteudo"});
+    const fs::path out = dir_ / "nao" / "existe" / "doc.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "diretório inexistente deve recusar sem baixar PII (fail-fast)";
+    EXPECT_FALSE(fs::exists(out));
+    EXPECT_FALSE(fs::exists(dir_ / "nao"));
+}
+
+TEST_F(CessDownload, DestinoEhUmDiretorioExistenteRecusaSemChamarHttp) {
+    // dest_path aponta para um diretório que já existe → não dá p/ gravar arquivo
+    // ali. Recusa na BORDA (camada 3a: destino existe e não é regular), antes do
+    // HTTP; o diretório permanece intacto e nada de PII é baixado.
+    // arrange
+    Harness h;
+    std::error_code ec;
+    const fs::path as_dir = dir_ / "ja_e_diretorio";
+    fs::create_directories(as_dir, ec);
+    h.http->push_response(HttpResponse{200, "conteudo"});
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, as_dir.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "destino que é diretório deve recusar sem baixar PII (fail-fast)";
+    EXPECT_TRUE(fs::is_directory(as_dir)) << "o diretório não pode ser corrompido";
+}
+
+TEST_F(CessDownload, SemPermissaoDeEscritaNoDiretorioViraCessErrorSemArquivoParcial) {
+    // Escrita atômica sob falha: diretório-pai sem permissão de escrita (0500) →
+    // a criação do temporário falha; NENHUM arquivo (final ou parcial) deve restar
+    // no diretório. root ignora permissões POSIX → skip nesse caso.
+    // arrange
+    if (::geteuid() == 0) {
+        GTEST_SKIP() << "rodando como root: permissões de diretório são ignoradas";
+    }
+    Harness h;
+    std::error_code ec;
+    const fs::path ro_dir = dir_ / "somente_leitura";
+    fs::create_directories(ro_dir, ec);
+    fs::permissions(ro_dir, fs::perms::owner_read | fs::perms::owner_exec,
+                    fs::perm_options::replace, ec);
+    ASSERT_FALSE(ec) << "não consegui ajustar permissões: " << ec.message();
+    h.http->push_response(HttpResponse{200, "conteudo que nao deve persistir"});
+    const fs::path out = ro_dir / "doc.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // restaura permissões ANTES de qualquer assert (p/ o TearDown limpar)
+    fs::permissions(ro_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(fs::exists(out)) << "nenhum arquivo final pode restar";
+    EXPECT_EQ(count_entries(ro_dir), 0u)
+        << "nenhum arquivo parcial/temporário pode restar (escrita atômica)";
+}
+
+TEST_F(CessDownload, SobrescreveArquivoExistenteNoDestino) {
+    // Re-download para o mesmo destino sobrescreve o conteúdo anterior de forma
+    // atômica (rename por cima). Garante que o resultado final é o novo conteúdo,
+    // sem mistura com o antigo.
+    // arrange
+    Harness h;
+    const fs::path out = dir_ / "doc.pdf";
+    {
+        std::ofstream pre(out, std::ios::binary | std::ios::trunc);
+        const std::string old = "conteudo-antigo-mais-longo-que-o-novo";
+        pre.write(old.data(), static_cast<std::streamsize>(old.size()));
+    }
+    h.http->push_response(HttpResponse{200, "novo"});
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto written = read_bytes(out);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, "novo") << "o destino deve conter exatamente o novo body";
+    EXPECT_EQ(count_entries(dir_), 1u) << "sem temporário órfão após sobrescrever";
+}
+
+TEST_F(CessDownload, DocIdNegativoComUrlAindaAssimMontaCaminho) {
+    // doc_id é int do contrato; o CESS usa ids >= 0, mas a porta não valida o
+    // sinal (não é responsabilidade dela) — apenas o compõe na URL. Documenta o
+    // comportamento observável (sem crash, sem tratamento especial).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "x"});
+    const fs::path out = dir_ / "neg.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, -1, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(h.http->calls().front().url,
+              "http://cess.local/file-transfer/" + std::string(kTcn) + "/-1");
+}
+
+TEST_F(CessDownload, ArquivoGravadoTemPermissao0600) {
+    // ADR-006: o documento assinado é PII médica (CPF/nome). O arquivo gravado
+    // deve ter permissões restritas (0600 — só o dono lê/escreve), independente
+    // do umask (fixamos via fchmod). owner_exec/grupo/outros devem ser zero.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "conteudo-pii"});
+    const fs::path out = dir_ / "perm.pdf";
+
+    // act
+    auto res = h.gateway.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    std::error_code ec;
+    const fs::perms p = fs::status(out, ec).permissions();
+    ASSERT_FALSE(ec);
+    EXPECT_EQ(p & fs::perms::owner_read, fs::perms::owner_read);
+    EXPECT_EQ(p & fs::perms::owner_write, fs::perms::owner_write);
+    EXPECT_EQ(p & fs::perms::owner_exec, fs::perms::none);
+    EXPECT_EQ(p & fs::perms::group_all, fs::perms::none)
+        << "grupo não pode ter permissão (PII médica — ADR-006)";
+    EXPECT_EQ(p & fs::perms::others_all, fs::perms::none)
+        << "outros não podem ter permissão (PII médica — ADR-006)";
+}
+
+TEST_F(CessDownload, ConteudoDoDocumentoNaoVazaNoLog) {
+    // ADR-006: o conteúdo do documento (PII médica) JAMAIS pode aparecer no log.
+    // Usamos um marcador improvável no body e um CapturingLogger; o marcador não
+    // pode constar de nenhuma mensagem logada.
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"pseudo-session-token"}});
+    const std::string marker = "PACIENTE-FULANO-CONTEUDO-SENSIVEL-12345";
+    http->push_response(HttpResponse{200, "%PDF " + marker + " fim"});
+    const fs::path out = dir_ / "doc.pdf";
+
+    // act
+    auto res = gw.download_document(kTcn, 0, out.string());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains(marker))
+        << "o conteúdo do documento JAMAIS pode aparecer no log (ADR-006)";
 }
 
 }  // namespace

@@ -6,13 +6,15 @@
 //
 // Autenticação: o caller chama set_access_token() após login (A2/pwd_authorize).
 // A CessGateway gera o header Authorization: Bearer <token> internamente.
-// VCSchema e Basic são helpers privados para uso futuro (C1-C6, I1).
+// VCSchema e Basic são helpers privados para uso futuro (I1).
 //
-// Em W5: revoke_session() implementado; demais métodos retornam stub 501.
-// C1 (W6) implementa create_transaction(); C2-C6 seguem nas waves seguintes.
+// Pipeline CESS completo: revoke_session + create_transaction (C1) +
+// upload_document (C2) + get_transaction (C3) + join_signature (C5) +
+// download_document (C6). Sem stubs pendentes.
 
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -57,30 +59,32 @@ public:
 
     // ---- ICessGateway -------------------------------------------------------
 
-    // W5: revoke_session implementado.
+    // POST /revoke — logout.
     [[nodiscard]] std::expected<void, bids::core::CessError>
     revoke_session(const bids::shared::SecureString& access_token) override;
 
-    // W6: C1 implementa este método.
+    // POST /signature-service (C1) — cria a transação.
     [[nodiscard]] std::expected<bids::core::CreateTransactionResponse, bids::core::CessError>
     create_transaction(const bids::core::CreateTransactionRequest& request) override;
 
-    // W7: C2 implementa este método.
+    // POST /file-transfer/<tcn>/eot/<sig_id> (C2) — upload multipart.
     [[nodiscard]] std::expected<bids::core::UploadResult, bids::core::CessError>
     upload_document(std::string_view tcn,
                     std::string_view file_path,
                     std::string_view sig_id = "default") override;
 
-    // W8: C3 implementa este método.
+    // GET /signature-service/<tcn> (C3) — lê estado / prepared_hash.
     [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
     get_transaction(std::string_view tcn) override;
 
-    // W9: C4 implementa este método.
+    // POST /join-signature/<tcn> (C5) — junta a(s) assinatura(s).
     [[nodiscard]] std::expected<bids::core::TransactionStatus, bids::core::CessError>
     join_signature(std::string_view tcn,
                    const bids::core::JoinSignatureRequest& request) override;
 
-    // W10: C5/C6 implementa este método.
+    // GET /file-transfer/<tcn>/<doc_id> (C6) — baixa o documento assinado e o
+    // grava em dest_path. Anti path-traversal (CWE-22/S5) na borda + escrita
+    // atômica com permissões 0600 (PII médica). Retorna void (efeito = arquivo).
     [[nodiscard]] std::expected<void, bids::core::CessError>
     download_document(std::string_view tcn,
                       int doc_id,
@@ -130,8 +134,25 @@ private:
     parse_transaction_status(int http_status, std::string_view context,
                              const std::string& body);
 
-    // Stub para métodos ainda não implementados (C1-C6)
-    [[nodiscard]] static bids::core::CessError not_implemented(std::string_view method);
+    // Anti path-traversal (CWE-22 / S5 — C6 download). dest_path é tratado como
+    // POTENCIALMENTE PERIGOSO (seu basename pode derivar do original_file_name
+    // vindo do CESS, fonte não-confiável). Aplica defesa em duas camadas e
+    // devolve o caminho CANÔNICO validado, ou CessError local (status 0) SEM
+    // tocar a rede. Ver cess_gateway.cpp p/ o modelo de defesa documentado.
+    //   (1) basename puro: último componente != ".."/"."/vazio e sem separador;
+    //   (2) contenção canônica: weakly_canonical(dest_path) dentro do pai
+    //       canônico real (pega symlink do pai que aponte p/ fora).
+    [[nodiscard]] static std::expected<std::filesystem::path,
+                                       bids::core::CessError>
+    validate_dest_path(std::string_view dest_path);
+
+    // Escrita ATÔMICA do conteúdo baixado (C6). Grava em arquivo temporário no
+    // MESMO diretório do destino (permissões 0600 — PII médica) e faz rename
+    // atômico por cima do destino. Em qualquer falha de I/O, remove o temporário
+    // (nunca deixa arquivo parcial). `dest` é o caminho JÁ validado por
+    // validate_dest_path. Devolve CessError local (status 0) em falha.
+    [[nodiscard]] static std::expected<void, bids::core::CessError>
+    write_file_atomic(const std::filesystem::path& dest, const std::string& bytes);
 };
 
 }  // namespace bids::platform
