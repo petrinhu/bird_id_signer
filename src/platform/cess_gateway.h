@@ -4,9 +4,12 @@
 // Implementação concreta de ICessGateway sobre IHttpClient (CurlHttpClient).
 // Base URL configurável: http://cess.local (prod) ou https://cess.lab.vaultid.com.br (homo).
 //
-// Autenticação: o caller chama set_access_token() após login (A2/pwd_authorize).
-// A CessGateway gera o header Authorization: Bearer <token> internamente.
-// VCSchema e Basic são helpers privados para uso futuro (I1).
+// Autenticação (S13): o caller chama set_session_auth(token, authorization) após
+// resolver a sessão (A2/pwd_authorize ou sessão reusada). A CessGateway monta o
+// header de Authorization em auth_header(): usa o authorization PRONTO (VCSchema,
+// de A2) quando presente, senão cai no Bearer <token>. set_access_token() segue
+// disponível (define só o token; Bearer mode). VCSchema/Basic builders são helpers
+// privados para uso futuro.
 //
 // Pipeline CESS completo: revoke_session + create_transaction (C1) +
 // upload_document (C2) + get_transaction (C3) + join_signature (C5) +
@@ -50,7 +53,15 @@ public:
     // Auth: define o access_token para chamadas subsequentes (Bearer mode).
     // Deve ser chamado após login bem-sucedido (A2). Move-friendly.
     void set_access_token(bids::shared::SecureString token);
-    void clear_access_token();  // logout — zera o token em memória
+    void clear_access_token();  // logout — zera o token E o authorization em memória
+
+    // S13 — define a credencial da sessão para C1–C6 (ver ICessGateway). Guarda o
+    // token (Bearer fallback) e o authorization PRONTO ("VCSchema <b64>"/"Bearer
+    // <tok>"). Quando authorization é não-vazio, o header de auth o usa tal qual;
+    // senão cai no Bearer <token>. authorization embute base64(username|token) → é
+    // SEGREDO (ADR-006): nunca logado.
+    void set_session_auth(bids::shared::SecureString token,
+                          std::string authorization) override;
 
     // Teto de tamanho de upload efetivamente em uso (bytes). Diagnóstico/teste.
     [[nodiscard]] std::uint64_t max_upload_bytes() const noexcept {
@@ -100,10 +111,18 @@ private:
     std::string base_url_;
     std::uint64_t max_upload_bytes_;          // teto de upload (C2/S5)
     bids::shared::SecureString access_token_;  // Bearer token da sessão atual
+    // S13 — header de Authorization PRONTO ("VCSchema <b64>" de A2). Quando
+    // não-vazio, tem prioridade sobre o Bearer no auth_header(). SEGREDO (ADR-006):
+    // embute base64(username|token); nunca logado. std::string (não SecureString)
+    // por decisão de design (espelha SessionState.authorization do Mid).
+    std::string authorization_;
 
     // Auth header builders (privados — usados pelos métodos de instância).
-    // bearer_header(): "Authorization: Bearer <token>"
-    [[nodiscard]] std::string bearer_header() const;
+    // auth_header(): escolhe o header de Authorization das chamadas C1–C6 (S13).
+    // Prefere authorization_ quando não-vazio ("Authorization: " + authorization_);
+    // senão "Authorization: Bearer <access_token_>". O segredo (token/authorization)
+    // é efêmero no retorno e vai ao array de headers do request — NUNCA ao log.
+    [[nodiscard]] std::string auth_header() const;
 
     // vcschema_header(): "Authorization: VCSchema <base64(username|token)>"
     // Formato VCSchema: base64url de "<username>|<access_token>"

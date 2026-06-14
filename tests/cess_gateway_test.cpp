@@ -2394,4 +2394,140 @@ TEST_F(CessDownload, ConteudoDoDocumentoNaoVazaNoLog) {
         << "o conteúdo do documento JAMAIS pode aparecer no log (ADR-006)";
 }
 
+// ===========================================================================
+// set_session_auth — escolha do header de Authorization (C1–C6)  (S13)
+// ===========================================================================
+//
+// S13: o orquestrador chama set_session_auth(token, authorization) ANTES de C1.
+// O gateway monta o header de Authorization em auth_header(): usa o authorization
+// PRONTO (VCSchema, de A2/pwd_authorize) quando NÃO-vazio; senão cai no Bearer
+// <token>. Aqui asserimos o header EXATO efetivamente despachado ao transporte —
+// agora possível porque o FakeHttpClient passou a capturar os extra_headers
+// (Call::headers). Pseudo-tokens inline (Allowlist de tests/*_test.cpp).
+//
+// SEGURANÇA (ADR-006): o authorization embute base64(username|token) → é segredo.
+// O gateway não o loga; estes testes inspecionam o header DESPACHADO (o que vai à
+// rede), não o log — é exatamente onde a credencial precisa aparecer.
+
+TEST(CessSessionAuth, AuthorizationNaoVazioVaiNoHeaderTalQual) {
+    // set_session_auth com authorization não-vazio → o header é "Authorization:
+    // <authorization>" (VCSchema PRONTO), NÃO o Bearer.
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_session_auth(SecureString{std::string_view{"pseudo-token-bearer"}},
+                        "VCSchema U09NRS1TQ0hFTUE=");
+    http->push_response(HttpResponse{201, kCreateBody});
+
+    // act — qualquer chamada CESS serve; usamos create_transaction (C1).
+    auto res = gw.create_transaction(make_pdf_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(http->calls().size(), 1u);
+    const auto& call = http->calls().front();
+    EXPECT_TRUE(call.has_header_containing("Authorization: VCSchema U09NRS1TQ0hFTUE="))
+        << "authorization PRONTO deve ir no header tal qual (VCSchema)";
+    // E NÃO deve usar o Bearer quando há authorization explícito.
+    EXPECT_FALSE(call.has_header_containing("Authorization: Bearer"))
+        << "com authorization VCSchema, o Bearer NAO deve ser usado";
+}
+
+TEST(CessSessionAuth, AuthorizationVazioCaiNoBearerComToken) {
+    // set_session_auth com authorization VAZIO → fallback "Authorization: Bearer
+    // <token>" (o caminho QR, p.ex., não tem VCSchema).
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_session_auth(SecureString{std::string_view{"pseudo-bearer-xyz"}},
+                        /*authorization=*/"");
+    http->push_response(HttpResponse{201, kCreateBody});
+
+    // act
+    auto res = gw.create_transaction(make_pdf_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& call = http->calls().front();
+    EXPECT_TRUE(call.has_header_containing("Authorization: Bearer pseudo-bearer-xyz"))
+        << "authorization vazio deve cair no Bearer <token>";
+}
+
+TEST(CessSessionAuth, SetAccessTokenSozinhoAindaUsaBearer) {
+    // Compatibilidade: set_access_token (sem set_session_auth) mantém o Bearer mode
+    // — não regredimos o caminho legado.
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_access_token(SecureString{std::string_view{"token-legado"}});
+    http->push_response(HttpResponse{201, kCreateBody});
+
+    // act
+    auto res = gw.create_transaction(make_pdf_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& call = http->calls().front();
+    EXPECT_TRUE(call.has_header_containing("Authorization: Bearer token-legado"));
+}
+
+TEST(CessSessionAuth, ClearAccessTokenLimpaTambemOAuthorization) {
+    // clear_access_token (logout) deve zerar o authorization também (senão sobraria
+    // uma credencial VCSchema pronta órfã, sem o token correspondente). Após clear
+    // + novo set_access_token, o header volta a ser o Bearer do NOVO token.
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_session_auth(SecureString{std::string_view{"tk-antigo"}},
+                        "VCSchema VkVMSE8=");
+    gw.clear_access_token();
+    gw.set_access_token(SecureString{std::string_view{"tk-novo"}});
+    http->push_response(HttpResponse{201, kCreateBody});
+
+    // act
+    auto res = gw.create_transaction(make_pdf_request());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& call = http->calls().front();
+    EXPECT_FALSE(call.has_header_containing("VCSchema"))
+        << "clear_access_token deve ter apagado o authorization VCSchema";
+    EXPECT_TRUE(call.has_header_containing("Authorization: Bearer tk-novo"));
+}
+
+TEST(CessSessionAuth, HeaderEscolhidoSeAplicaATodosOsMetodosCess) {
+    // O auth_header() é compartilhado por C1–C6: uma vez setado o authorization,
+    // ele aparece no GET (C3), no upload (C2), no join (C5) e no download (C6) —
+    // não só no create. Verificamos um GET (get_transaction) e um POST (join).
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_session_auth(SecureString{std::string_view{"tk"}},
+                        "VCSchema QUJD");
+    http->push_response(HttpResponse{201, kGetBodyDoisDocs});  // p/ get_transaction
+
+    // act — C3
+    auto g = gw.get_transaction(kTcn);
+
+    // assert — C3 levou o header VCSchema
+    ASSERT_TRUE(g.has_value()) << g.error().message;
+    EXPECT_TRUE(http->calls().back().has_header_containing(
+        "Authorization: VCSchema QUJD"))
+        << "o GET (C3) também deve carregar o header da sessão";
+
+    // act — C5 (join) reusa a mesma credencial
+    JoinSignatureRequest jreq;
+    bids::core::SignaturePart part{0};
+    part.raw_signature = SecureString{std::string_view{"BASE64SIG"}};
+    jreq.parts.push_back(std::move(part));
+    http->push_response(HttpResponse{201, kGetBodyDoisDocs});
+    auto j = gw.join_signature(kTcn, jreq);
+
+    // assert — C5 levou o mesmo header
+    ASSERT_TRUE(j.has_value()) << j.error().message;
+    EXPECT_TRUE(http->calls().back().has_header_containing(
+        "Authorization: VCSchema QUJD"))
+        << "o join (C5) também deve carregar o header da sessão";
+}
+
 }  // namespace

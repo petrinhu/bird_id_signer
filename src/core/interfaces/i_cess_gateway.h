@@ -160,6 +160,16 @@ class ICessGateway {
 public:
     virtual ~ICessGateway() = default;
 
+    // Define a credencial da sessão para as chamadas CESS subsequentes (C1–C6).
+    // Deve ser chamada APÓS a autenticação (A2/pwd_authorize ou sessão reusada do
+    // keyring) e ANTES de create_transaction — sem ela, as chamadas sairiam sem
+    // Authorization (S13). authorization = valor PRONTO do header ("VCSchema <b64>"
+    // de A2; embute base64(username|access_token) → é SEGREDO, ADR-006: nunca
+    // logar); quando vazio, a implementação cai no Bearer <token>. O token segue
+    // necessário para o revoke (POST /revoke recebe o token explicitamente).
+    virtual void set_session_auth(bids::shared::SecureString token,
+                                  std::string authorization) = 0;
+
     // POST /signature-service. Cria a transação e devolve o tcn.
     [[nodiscard]] virtual std::expected<CreateTransactionResponse, CessError>
     create_transaction(const CreateTransactionRequest& request) = 0;

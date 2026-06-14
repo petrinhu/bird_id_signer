@@ -344,18 +344,27 @@ void LoginView::post_outcome(Outcome outcome, std::string error_msg) {
     m_dispatcher.emit();
 }
 
-void LoginView::persist_token(std::string_view token, int expires_in) {
+void LoginView::persist_token(std::string_view token, int expires_in,
+                              std::string_view authorization,
+                              std::string_view provider) {
     if (!m_store) {
         return;
     }
     // expires_at absoluto (ADR-006). Persistência best-effort: a sessão já existe
     // no servidor; falha local só impede o "lembrar sessão".
+    //
+    // S13 — guarda também o authorization (header VCSchema PRONTO p/ o CESS) e o
+    // provider. O authorization embute base64(username|access_token) → é SEGREDO,
+    // e por isso vai SÓ no keyring (libsecret), nunca em arquivo de texto; o
+    // MainWindow os relê desta chave p/ montar o ReusableSession (S13). Caminhos
+    // sem authorization/provider (ex.: QR) gravam string vazia — não quebra. O
+    // desenho do JSON vive em login_logic.h (serialize_session_json), num único
+    // lugar testável (DRY) — espelhado por parse_session_json na leitura.
     const long expires_at =
         static_cast<long>(std::time(nullptr)) + expires_in;
-    const nlohmann::json j{{"token", std::string(token)},
-                           {"expires_at", expires_at}};
-    static_cast<void>(
-        m_store->write("access_token", j.dump()));  // NOLINT(bugprone-unused-return-value)
+    static_cast<void>(m_store->write(  // NOLINT(bugprone-unused-return-value)
+        "access_token", bids::ui::serialize_session_json(
+                            token, expires_at, authorization, provider)));
 }
 
 // ── Cliques ────────────────────────────────────────────────────────────────
@@ -465,7 +474,11 @@ void LoginView::do_login(std::string cpf, std::string otp_plain,
         return;
     }
 
-    persist_token(result->access_token.view(), result->expires_in);
+    // S13 — persiste a sessão COM o authorization (VCSchema) e o provider vindos da
+    // resposta do pwd_authorize, para o ReusableSession reconstruí-los e o CESS
+    // aceitar as chamadas C1–C6. Ambos são ecoados pelo Bird-ID em PwdAuthorizeResponse.
+    persist_token(result->access_token.view(), result->expires_in,
+                  result->authorization, result->provider);
     post_outcome(Outcome::kAuthSuccess, {});
 }
 
@@ -556,7 +569,11 @@ void LoginView::run_qr_polling(std::stop_token st, std::string short_token) {
     while (!st.stop_requested()) {
         auto polled = m_gateway->poll_push_token(short_token);
         if (polled) {
-            persist_token(polled->access_token.view(), polled->expires_in);
+            // S13 — o fluxo QR/Push (PollPushResponse) NÃO traz authorization nem
+            // provider; gravamos vazios (o CESS, nesse caso, cai no Bearer <token>
+            // do gateway). Não quebra o "lembrar sessão".
+            persist_token(polled->access_token.view(), polled->expires_in,
+                          /*authorization=*/"", /*provider=*/"");
             post_outcome(Outcome::kAuthSuccess, {});
             return;
         }

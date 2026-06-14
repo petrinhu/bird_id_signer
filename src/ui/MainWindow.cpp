@@ -8,8 +8,11 @@
 #include <string>
 #include <utility>
 
+#include <string.h>  // explicit_bzero (zeragem do buffer intermediário — ADR-006)
+
 #include "platform/json_utils.h"
 #include "ui/SettingsDialog.h"
+#include "ui/login_logic.h"        // parse_session_json (esquema da sessão — S13)
 #include "ui/sign_flow_ui_logic.h"
 
 namespace ui {
@@ -350,21 +353,30 @@ void MainWindow::start_sign_flow() {
     in.settings = m_sign_view->current_signature_settings();
 
     // Sessão reutilizável do keyring (ADR-008). Lemos da MESMA chave que o
-    // check_session_on_startup usa ("access_token" JSON {token, expires_at}).
+    // check_session_on_startup usa ("access_token" JSON {token, expires_at,
+    // authorization, provider}).
     //
-    // ACHADO (gap de contrato): essa persistência (LoginView) NÃO guarda o header
-    // "authorization" (VCSchema) nem o provider; o orquestrador (persist_session)
-    // grava em chaves separadas (session_access_token) também sem o authorization.
-    // Logo o ReusableSession vai com authorization VAZIO — o CESS pode recusar em
-    // produção. A montagem está pronta para recebê-lo quando a persistência
-    // evoluir (ver retorno da fatia).
+    // S13 — extraímos também o authorization (header VCSchema PRONTO p/ o CESS) e o
+    // provider, que o LoginView passou a persistir. Eles vão para o ReusableSession
+    // (campos já existentes em SignFlowUiInput) e, daí, ao gateway via
+    // set_session_auth no orquestrador — sem isso, as chamadas C1–C6 sairiam sem
+    // Authorization. authorization/provider ausentes (sessão antiga ou caminho QR)
+    // ficam vazios (o gateway cai no Bearer <token>) — não quebra. O parse vive em
+    // login_logic.h (parse_session_json — defensivo/fail-secure, mesmo esquema da
+    // escrita). O token é convertido p/ SecureString IMEDIATAMENTE (mlock + zeragem)
+    // e o buffer std::string intermediário é zerado (janela mínima — ADR-006). O
+    // authorization é SEGREDO — não logamos.
     if (m_store) {
         if (auto raw = m_store->read("access_token"); raw) {
-            if (auto json = bids::json::parse_safe(*raw); json) {
-                if (auto token = bids::json::get_string(*json, "token"); token) {
-                    in.access_token = bids::shared::SecureString(*token);
-                }
+            bids::ui::PersistedSession sess = bids::ui::parse_session_json(*raw);
+            if (!sess.token.empty()) {
+                in.access_token = bids::shared::SecureString(sess.token);
+                // Zera o buffer intermediário do token (não é o keyring nem o
+                // SecureString final): encurta a janela como std::string swappável.
+                explicit_bzero(sess.token.data(), sess.token.size());
             }
+            in.authorization = std::move(sess.authorization);
+            in.provider = std::move(sess.provider);
         }
     }
     if (in.access_token.empty()) {

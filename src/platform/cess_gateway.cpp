@@ -173,14 +173,31 @@ void CessGateway::set_access_token(bids::shared::SecureString token) {
 
 void CessGateway::clear_access_token() {
     access_token_.clear();
+    // Logout (S13): zera também o authorization (embute o token → SEGREDO), para
+    // não deixar uma credencial pronta órfã após o token ter sido limpo.
+    authorization_.clear();
+}
+
+void CessGateway::set_session_auth(bids::shared::SecureString token,
+                                   std::string authorization) {
+    // S13 — credencial da sessão para C1–C6. O token é o fallback Bearer; o
+    // authorization (quando não-vazio) tem prioridade no auth_header(). Nenhum dos
+    // dois é logado (ADR-006).
+    access_token_ = std::move(token);
+    authorization_ = std::move(authorization);
 }
 
 // ---- auth header builders -------------------------------------------------
 
-std::string CessGateway::bearer_header() const {
-    // SecureString::view() é estável enquanto o objeto vive; a string montada
-    // aqui contém o segredo e é efêmera (vai para o array de headers do request,
-    // nunca para log).
+std::string CessGateway::auth_header() const {
+    // S13 — escolhe o header de Authorization das chamadas C1–C6. O authorization
+    // PRONTO (VCSchema, vindo de A2/pwd_authorize) tem prioridade quando presente;
+    // na sua ausência, cai no Bearer com o access_token. Em ambos os casos a string
+    // montada contém SEGREDO e é efêmera (vai ao array de headers do request, NUNCA
+    // ao log — ADR-006). SecureString::view() é estável enquanto o objeto vive.
+    if (!authorization_.empty()) {
+        return "Authorization: " + authorization_;
+    }
     return "Authorization: Bearer " + std::string(access_token_.view());
 }
 
@@ -350,9 +367,10 @@ CessGateway::create_transaction(
     const std::string url = endpoint(base_url_, "/signature-service");
     const std::string payload = body.dump();
 
-    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Accept
-    // explícito; Content-Type é injetado pelo post_json.
-    std::array<std::string, 2> headers{bearer_header(),
+    // Authorization da sessão via auth_header() (S13: VCSchema preferido, Bearer
+    // fallback; efêmero, nunca logado — ADR-006). Accept explícito; Content-Type é
+    // injetado pelo post_json.
+    std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
     auto res = http_->post_json(url, payload,
@@ -490,10 +508,11 @@ CessGateway::upload_document(std::string_view tcn,
         endpoint(base_url_, "/file-transfer/" + std::string(tcn) + "/eot/" +
                                 std::string(sig_id));
 
-    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). O
-    // CurlHttpClient injeta "Accept: application/json" e Content-Type do
-    // multipart por conta própria; aqui só o Authorization.
-    std::array<std::string, 1> headers{bearer_header()};
+    // Authorization da sessão via auth_header() (S13: VCSchema preferido, Bearer
+    // fallback; efêmero, nunca logado — ADR-006). O CurlHttpClient injeta
+    // "Accept: application/json" e o Content-Type do multipart por conta própria;
+    // aqui só o Authorization.
+    std::array<std::string, 1> headers{auth_header()};
 
     // O transporte faz STREAMING do arquivo (curl_mime) — não carrega em RAM.
     auto res = http_->post_multipart(url, path, /*field_name=*/"document",
@@ -742,7 +761,7 @@ CessGateway::get_transaction(std::string_view tcn) {
 
     // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Accept
     // explícito (o CESS responde JSON).
-    std::array<std::string, 2> headers{bearer_header(),
+    std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
     auto res = http_->get(url, std::span<const std::string>(headers));
@@ -844,9 +863,10 @@ CessGateway::join_signature(std::string_view tcn,
         endpoint(base_url_, "/join-signature/" + std::string(tcn));
     const std::string body = body_json.dump();
 
-    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Accept
-    // explícito; Content-Type é injetado pelo post_json.
-    std::array<std::string, 2> headers{bearer_header(),
+    // Authorization da sessão via auth_header() (S13: VCSchema preferido, Bearer
+    // fallback; efêmero, nunca logado — ADR-006). Accept explícito; Content-Type é
+    // injetado pelo post_json.
+    std::array<std::string, 2> headers{auth_header(),
                                        "Accept: application/json"};
 
     auto res = http_->post_json(url, body,
@@ -1165,9 +1185,10 @@ CessGateway::download_document(std::string_view tcn, int doc_id,
         endpoint(base_url_, "/file-transfer/" + std::string(tcn) + "/" +
                                 std::to_string(doc_id));
 
-    // Bearer com o token de sessão (efêmero, nunca logado — ADR-006). Sem Accept
-    // application/json: a resposta são BYTES binários (PDF/p7s), não JSON.
-    std::array<std::string, 1> headers{bearer_header()};
+    // Authorization da sessão via auth_header() (S13: VCSchema preferido, Bearer
+    // fallback; efêmero, nunca logado — ADR-006). Sem Accept application/json: a
+    // resposta são BYTES binários (PDF/p7s), não JSON.
+    std::array<std::string, 1> headers{auth_header()};
 
     auto res = http_->get(url, std::span<const std::string>(headers));
     if (!res) {

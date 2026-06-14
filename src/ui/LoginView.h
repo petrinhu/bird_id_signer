@@ -117,7 +117,12 @@ private:
     void run_qr_polling(std::stop_token st, std::string short_token);
 
     // helpers --------------------------------------------------------------
-    void persist_token(std::string_view token, int expires_in);
+    // Persiste a sessão no keyring (chave "access_token", JSON). authorization
+    // (VCSchema, SEGREDO — S13/ADR-006) e provider (não-secreto) entram no JSON
+    // para o ReusableSession reconstruí-los depois; vazios em caminhos que não os
+    // têm (ex.: QR), sem quebrar.
+    void persist_token(std::string_view token, int expires_in,
+                       std::string_view authorization, std::string_view provider);
     void post_outcome(Outcome outcome, std::string error_msg);
 
     static void on_login_clicked(GtkButton* btn, gpointer data);

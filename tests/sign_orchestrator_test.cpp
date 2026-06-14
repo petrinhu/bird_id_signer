@@ -1007,6 +1007,93 @@ TEST_F(SignOrchestratorTest, FluxoCompletoChegaADoneComResultado) {
     EXPECT_EQ(result->saved_path.filename().string(), "contrato.pdf");
 }
 
+// ===========================================================================
+// S13 — propagação da sessão/auth ao CESS (set_session_auth ANTES de C1)
+// ===========================================================================
+//
+// O bloqueador do fluxo CESS real: o I1 deve injetar a credencial da sessão no
+// gateway (set_session_auth) ANTES de create_transaction — senão, em produção, as
+// chamadas C1–C6 sairiam sem Authorization. Asserimos: chamado exatamente 1x, com
+// o token+authorization da sessão, e ANTES do 1º create_transaction.
+
+TEST_F(SignOrchestratorTest, PropagaSessaoAoCessAntesDoCreateTransaction) {
+    // arrange — fluxo completo (reusada): a sessão carrega token+authorization.
+    given_create_ok();
+    given_upload_ok();
+    given_get_prepared();
+    given_sign_ok();
+    given_join_signed();
+    SignOrchestrator orch = make();
+    std::stop_source src;
+
+    // act
+    auto result = orch.run(request_with_reusable_session(), collector(), src.get_token());
+
+    // assert
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    // (1) chamado exatamente uma vez.
+    EXPECT_EQ(cess_.set_session_auth_call_count(), 1)
+        << "a credencial da sessao deve ser definida exatamente uma vez";
+    // (2) com o authorization (VCSchema) e o token da sessao reusada (fixture).
+    EXPECT_EQ(cess_.last_session_authorization(), "VCSchema c29tZS1zY2hlbWE=");
+    EXPECT_EQ(cess_.last_session_token().view(), "token-de-sessao-valido");
+    // (3) ANTES do 1o create_transaction (prova de ordenacao): no inicio do create,
+    //     set_session_auth ja havia ocorrido (>= 1).
+    EXPECT_GE(cess_.set_session_auth_calls_before_first_create(), 1)
+        << "set_session_auth deve ocorrer ANTES de create_transaction (C1)";
+}
+
+TEST_F(SignOrchestratorTest, PropagaSessaoAoCessTambemNoLoginPorSenha) {
+    // PasswordLogin: a credencial vinda do pwd_authorize (token+authorization) tem
+    // de chegar ao CESS do mesmo jeito (antes de C1).
+    // arrange
+    given_auth_ok();  // pwd_authorize devolve token + authorization "VCSchema ..."
+    given_create_ok();
+    given_upload_ok();
+    given_get_prepared();
+    given_sign_ok();
+    given_join_signed();
+    SignOrchestrator orch = make();
+    std::stop_source src;
+
+    // act
+    auto result = orch.run(request_with_password_login(), collector(), src.get_token());
+
+    // assert
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    EXPECT_EQ(cess_.set_session_auth_call_count(), 1);
+    EXPECT_EQ(cess_.last_session_authorization(), "VCSchema c29tZS1zY2hlbWE=");
+    EXPECT_EQ(cess_.last_session_token().view(), "tk-novo-deste-fluxo");
+    EXPECT_GE(cess_.set_session_auth_calls_before_first_create(), 1);
+}
+
+TEST_F(SignOrchestratorTest, SetSessionAuthNaoVazaSegredoNoLogNemNoEvento) {
+    // ADR-006: a credencial (token e authorization VCSchema) JAMAIS pode aparecer
+    // no log do orquestrador nem em ProgressEvent.message — set_session_auth a
+    // entrega ao gateway, que a usa só no header (nunca loga).
+    // arrange
+    given_create_ok();
+    given_upload_ok();
+    given_get_prepared();
+    given_sign_ok();
+    given_join_signed();
+    SignOrchestrator orch = make();
+    std::stop_source src;
+
+    // act
+    auto result = orch.run(request_with_reusable_session(), collector(), src.get_token());
+    (void)result.has_value();
+
+    // assert — nem o token nem o authorization aparecem no log/eventos.
+    const std::string log_text = logger_.all_text();
+    EXPECT_THAT(log_text, Not(::testing::HasSubstr("token-de-sessao-valido")));
+    EXPECT_THAT(log_text, Not(::testing::HasSubstr("VCSchema c29tZS1zY2hlbWE=")));
+    for (const auto& e : events_) {
+        EXPECT_THAT(e.message, Not(::testing::HasSubstr("token-de-sessao-valido")));
+        EXPECT_THAT(e.message, Not(::testing::HasSubstr("VCSchema c29tZS1zY2hlbWE=")));
+    }
+}
+
 TEST_F(SignOrchestratorTest, DownloadUsaBaseConfiavelEFilenameDoCess) {
     // §10.1: o I1 chama download com a base = destination_dir (confiável) e o
     // filename = original_file_name vindo do CESS (não-confiável). Verifica os

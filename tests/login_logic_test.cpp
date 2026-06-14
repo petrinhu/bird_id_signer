@@ -21,6 +21,8 @@
 #include <optional>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
 #include <gtest/gtest.h>
 
 #include "core/interfaces/i_secret_store.h"
@@ -35,8 +37,11 @@ using bids::core::SecretErrorKind;
 using bids::platform::test_doubles::FakeSecretStore;
 using bids::shared::SecureString;
 using bids::ui::is_pending_status;
+using bids::ui::parse_session_json;
+using bids::ui::PersistedSession;
 using bids::ui::resolve_credential;
 using bids::ui::resolve_credential_secure;
+using bids::ui::serialize_session_json;
 
 // ===========================================================================
 // is_pending_status — semântica de polling do QR/Push
@@ -235,6 +240,88 @@ TEST(ResolveCredentialSecure, ParidadeDeResolucaoComResolveCredential) {
         resolve_credential_secure(&store, "client_secret", "fb");
 
     EXPECT_EQ(sec.view(), plain);
+}
+
+// ===========================================================================
+// serialize/parse_session_json — round-trip da sessão persistida (S13)
+// ===========================================================================
+//
+// O esquema do JSON gravado na chave "access_token" (token + expires_at +
+// authorization + provider) vive num único lugar (login_logic.h). Estes testes
+// travam o round-trip: o que o LoginView serializa, o MainWindow re-parseia com
+// fidelidade — provando que o authorization (VCSchema, S13) e o provider deixam
+// de chegar vazios ao ReusableSession. Pseudo-valores (Allowlist de tests/*).
+
+TEST(SessionJson, RoundTripPreservaTodosOsCampos) {
+    // arrange — serializa com authorization (VCSchema) e provider preenchidos.
+    const std::string raw = serialize_session_json(
+        "pseudo-bearer-tok", /*expires_at=*/1893456000,
+        "VCSchema U09NRS1TQ0hFTUE=", "SOLUTIHOM");
+
+    // act — re-parseia.
+    const PersistedSession s = parse_session_json(raw);
+
+    // assert — fidelidade ponta-a-ponta.
+    EXPECT_EQ(s.token, "pseudo-bearer-tok");
+    EXPECT_EQ(s.expires_at, 1893456000);
+    EXPECT_EQ(s.authorization, "VCSchema U09NRS1TQ0hFTUE=");
+    EXPECT_EQ(s.provider, "SOLUTIHOM");
+}
+
+TEST(SessionJson, AuthorizationEProviderVaziosRoundTripComoVazios) {
+    // Caminho QR (sem VCSchema/provider): serializa vazios → re-parseia vazios,
+    // sem quebrar (o gateway cai no Bearer <token>).
+    const std::string raw = serialize_session_json(
+        "tok", /*expires_at=*/100, /*authorization=*/"", /*provider=*/"");
+    const PersistedSession s = parse_session_json(raw);
+    EXPECT_EQ(s.token, "tok");
+    EXPECT_TRUE(s.authorization.empty());
+    EXPECT_TRUE(s.provider.empty());
+    EXPECT_EQ(s.expires_at, 100);
+}
+
+TEST(SessionJson, ParseDeJsonAntigoSemAuthorizationNemProviderDegradaParaVazio) {
+    // Retrocompatibilidade: uma sessão persistida ANTES do S13 só tem token +
+    // expires_at. O parse não deve falhar; authorization/provider viram "".
+    const std::string legacy =
+        R"({"token":"tk-antigo","expires_at":1700000000})";
+    const PersistedSession s = parse_session_json(legacy);
+    EXPECT_EQ(s.token, "tk-antigo");
+    EXPECT_EQ(s.expires_at, 1700000000);
+    EXPECT_TRUE(s.authorization.empty());
+    EXPECT_TRUE(s.provider.empty());
+}
+
+TEST(SessionJson, ParseDeJsonMalformadoNaoLancaERetornaDefault) {
+    // Fail-secure: JSON corrompido (keyring adulterado) não lança; tudo default.
+    const PersistedSession s = parse_session_json("<<< nao json >>>");
+    EXPECT_TRUE(s.token.empty());
+    EXPECT_TRUE(s.authorization.empty());
+    EXPECT_TRUE(s.provider.empty());
+    EXPECT_EQ(s.expires_at, 0);
+}
+
+TEST(SessionJson, ParseToleraCampoComTipoErradoSemLancar) {
+    // expires_at como string (não-inteiro) → get_int falha → degrada para 0, sem
+    // lançar. token válido ainda é lido. (defensivo)
+    const std::string raw =
+        R"({"token":"tk","expires_at":"oops","provider":"X"})";
+    const PersistedSession s = parse_session_json(raw);
+    EXPECT_EQ(s.token, "tk");
+    EXPECT_EQ(s.provider, "X");
+    EXPECT_EQ(s.expires_at, 0) << "expires_at malformado degrada para 0";
+}
+
+TEST(SessionJson, SerializaProduzJsonValidoComAsQuatroChaves) {
+    // O JSON serializado deve ser válido e conter as quatro chaves do esquema.
+    const std::string raw =
+        serialize_session_json("t", 1, "VCSchema A", "P");
+    const auto j = nlohmann::json::parse(raw);
+    EXPECT_TRUE(j.contains("token"));
+    EXPECT_TRUE(j.contains("expires_at"));
+    EXPECT_TRUE(j.contains("authorization"));
+    EXPECT_TRUE(j.contains("provider"));
+    EXPECT_EQ(j.at("expires_at"), 1);
 }
 
 }  // namespace

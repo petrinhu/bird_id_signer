@@ -34,6 +34,21 @@ public:
         std::string body;    // preenchido em POST_JSON (body JSON serializado)
         // POST_MULTIPART: file_path.string() gravado em body por conveniência
         std::string field;   // POST_MULTIPART: field_name do formulário (ex.: "document")
+        // Cópia dos extra_headers passados (linha-a-linha, ex.: "Authorization: ...").
+        // Aditivo (S13): permite asserir o header escolhido sem refatorar o fake; os
+        // casos antigos que não inspecionam headers seguem inalterados.
+        std::vector<std::string> headers;
+
+        // true se ALGUM header capturado contém `needle` como substring. Conveniência
+        // p/ testes do header de auth (S13) — evita varrer o vetor no caso de uso.
+        [[nodiscard]] bool has_header_containing(std::string_view needle) const {
+            for (const auto& h : headers) {
+                if (h.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            return false;
+        }
     };
 
     // Enfileira uma resposta bem-sucedida para a próxima chamada.
@@ -61,19 +76,20 @@ public:
 
     [[nodiscard]] std::expected<bids::core::HttpResponse, bids::core::HttpError>
     get(std::string_view url,
-        std::span<const std::string> /*extra_headers*/ = {},
+        std::span<const std::string> extra_headers = {},
         std::stop_token /*stop*/ = {}) override {
-        calls_.push_back(Call{"GET", std::string(url), {}, {}});
+        calls_.push_back(Call{"GET", std::string(url), {}, {},
+                              copy_headers(extra_headers)});
         return dequeue();
     }
 
     [[nodiscard]] std::expected<bids::core::HttpResponse, bids::core::HttpError>
     post_json(std::string_view url,
               std::string_view body,
-              std::span<const std::string> /*extra_headers*/ = {},
+              std::span<const std::string> extra_headers = {},
               std::stop_token /*stop*/ = {}) override {
-        calls_.push_back(
-            Call{"POST_JSON", std::string(url), std::string(body), {}});
+        calls_.push_back(Call{"POST_JSON", std::string(url), std::string(body),
+                              {}, copy_headers(extra_headers)});
         return dequeue();
     }
 
@@ -81,10 +97,11 @@ public:
     post_multipart(std::string_view url,
                    const std::filesystem::path& file_path,
                    std::string_view field_name,
-                   std::span<const std::string> /*extra_headers*/ = {},
+                   std::span<const std::string> extra_headers = {},
                    std::stop_token /*stop*/ = {}) override {
         calls_.push_back(Call{"POST_MULTIPART", std::string(url),
-                              file_path.string(), std::string(field_name)});
+                              file_path.string(), std::string(field_name),
+                              copy_headers(extra_headers)});
         return dequeue();
     }
 
@@ -95,6 +112,13 @@ public:
     void set_pinned_pubkey(std::string_view /*pubkey*/) override {}
 
 private:
+    // Copia o span de headers para um vetor próprio (o span aponta p/ buffer do
+    // chamador, efêmero; o registro de Call precisa de cópia própria).
+    [[nodiscard]] static std::vector<std::string> copy_headers(
+        std::span<const std::string> hs) {
+        return std::vector<std::string>(hs.begin(), hs.end());
+    }
+
     using QueueItem =
         std::variant<bids::core::HttpResponse, bids::core::HttpError>;
 

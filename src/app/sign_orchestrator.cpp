@@ -56,6 +56,13 @@ using bids::core::StepErrorKind;
 // (LoginView) lê ambas e reconstrói o OAuthToken (is_valid_at).
 constexpr std::string_view kSessionTokenKey = "session_access_token";
 constexpr std::string_view kSessionExpiresAtKey = "session_expires_at";
+// S13 — credencial pronta do CESS (VCSchema; SEGREDO — só no keyring, ADR-006) e
+// provider (não-secreto). Persistidas junto da sessão criada neste fluxo para que
+// uma reutilização posterior (via PasswordLogin que virou sessão) leve o
+// authorization/provider — senão o ReusableSession chegaria com authorization vazio
+// e o CESS poderia recusar. Best-effort como o resto da persistência.
+constexpr std::string_view kSessionAuthorizationKey = "session_authorization";
+constexpr std::string_view kSessionProviderKey = "session_provider";
 
 // Traduz o ApiError do Bird-ID em StepErrorKind, consumindo a mesma semântica
 // de resiliência da F2b (status 0 = pré-transporte/rede; 5xx = transitório;
@@ -663,6 +670,28 @@ void SignOrchestrator::persist_session(const SessionState& session) {
                      "sessao no keyring; sessao nao persistida");
         return;
     }
+
+    // S13 — authorization (VCSchema, SEGREDO) + provider (não-secreto). São
+    // COMPLEMENTARES: a sessão (token+expires_at) já está válida acima; se estes
+    // não gravarem, NÃO invalidamos a sessão (degradação: uma reutilização futura
+    // pode chegar sem authorization e o CESS recusar — preferível a perder a
+    // sessão recém-criada). Só gravamos o authorization quando não-vazio (um
+    // caminho QR pode tê-lo vazio); o provider grava mesmo vazio (sobrescreve
+    // resíduo de sessão anterior). NUNCA loga o valor do authorization (ADR-006).
+    if (!session.authorization.empty()) {
+        if (auto wa = secrets_.write(kSessionAuthorizationKey,
+                                     session.authorization);
+            !wa) {
+            logger_.warn("SignOrchestrator: nao foi possivel salvar o "
+                         "authorization da sessao no keyring (reutilizacao pode "
+                         "exigir novo login no CESS)");
+        }
+    }
+    if (auto wp = secrets_.write(kSessionProviderKey, session.provider); !wp) {
+        logger_.warn("SignOrchestrator: nao foi possivel salvar o provider da "
+                     "sessao no keyring");
+    }
+
     logger_.info("SignOrchestrator: sessao persistida no keyring (reutilizavel)");
 }
 
@@ -689,6 +718,17 @@ SignOrchestrator::run(SignFlowRequest request,
     // Mantém a sessão viva no escopo de run() (zeragem RAII ao fim — §6). A flag
     // created_this_flow governa o revoke condicional da compensação (F9).
     SessionState session_state = std::move(*session);
+
+    // S13 — propaga a credencial da sessão ao CESS ANTES de qualquer chamada CESS
+    // (C1–C6). Sem isso, create_transaction/upload/... sairiam sem Authorization em
+    // produção. Passa o authorization PRONTO (VCSchema, de A2/keyring); quando
+    // vazio, o gateway cai no Bearer <token>. Cópia protegida do token via
+    // SecureString{...view()} (mesmo padrão de sign_hash — NÃO movemos o token, que
+    // segue necessário para o revoke condicional na compensação, §2.2/§6). O
+    // authorization é SEGREDO (embute o token) — nunca logado (ADR-006).
+    cess_.set_session_auth(
+        bids::shared::SecureString{session_state.access_token.view()},
+        session_state.authorization);
 
     // Contexto acumulado da SAGA: tcn (C1), documents+prepared_hash (C3),
     // raw_signatures (C4). Variável LOCAL move-only: as raw_signatures (SEGREDO)

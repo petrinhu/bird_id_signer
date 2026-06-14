@@ -117,6 +117,27 @@ public:
         revoke_session_error_ = std::move(e);
     }
 
+    // ---- set_session_auth: observabilidade (S13) ----------------------------
+
+    // Quantas vezes set_session_auth foi chamado.
+    [[nodiscard]] int set_session_auth_call_count() const noexcept {
+        return set_session_auth_calls_;
+    }
+    // Último token recebido (compare via .view()). Cópia protegida (SecureString).
+    [[nodiscard]] const SecureString& last_session_token() const noexcept {
+        return last_session_token_;
+    }
+    // Último authorization (header VCSchema/Bearer pronto) recebido.
+    [[nodiscard]] const std::string& last_session_authorization() const noexcept {
+        return last_session_authorization_;
+    }
+    // Valor de set_session_auth_call_count() observado no INÍCIO do 1º
+    // create_transaction. >= 1 prova que a credencial foi definida ANTES de C1
+    // (S13). -1 enquanto create_transaction ainda não foi chamado.
+    [[nodiscard]] int set_session_auth_calls_before_first_create() const noexcept {
+        return set_session_auth_before_first_create_;
+    }
+
     // ---- Contadores de chamadas ---------------------------------------------
 
     [[nodiscard]] int create_transaction_call_count() const noexcept {
@@ -163,12 +184,16 @@ public:
         last_base_dir_.clear();
         last_filename_.clear();
         revoke_session_error_.reset();
+        last_session_token_.clear();
+        last_session_authorization_.clear();
         create_transaction_calls_  = 0;
         upload_document_calls_     = 0;
         get_transaction_calls_     = 0;
         join_signature_calls_      = 0;
         download_document_calls_   = 0;
         revoke_session_calls_      = 0;
+        set_session_auth_calls_    = 0;
+        set_session_auth_before_first_create_ = -1;
     }
 
     // ---- ICessGateway -------------------------------------------------------
@@ -176,6 +201,11 @@ public:
     [[nodiscard]] std::expected<CreateTransactionResponse, CessError>
     create_transaction(const CreateTransactionRequest& /*request*/) override {
         ++create_transaction_calls_;
+        // Registra (uma única vez) quantos set_session_auth haviam ocorrido ANTES
+        // do 1º create — prova de ordenação para o teste do S13.
+        if (set_session_auth_before_first_create_ < 0) {
+            set_session_auth_before_first_create_ = set_session_auth_calls_;
+        }
         if (create_transaction_error_) {
             return std::unexpected(*create_transaction_error_);
         }
@@ -271,6 +301,15 @@ public:
         return {};
     }
 
+    void set_session_auth(SecureString token,
+                          std::string authorization) override {
+        ++set_session_auth_calls_;
+        // Cópia protegida do token (move do parâmetro recebido por valor — sem
+        // cópia extra de segredo). O teste compara via .view().
+        last_session_token_ = std::move(token);
+        last_session_authorization_ = std::move(authorization);
+    }
+
 private:
     // Item da fila de polling de get_transaction: ou um status, ou um erro.
     struct QueuedStatus {
@@ -294,12 +333,19 @@ private:
     std::string                              last_filename_;
     std::optional<CessError>                 revoke_session_error_;
 
+    // set_session_auth (S13): último token/authorization e ordenação vs create.
+    SecureString last_session_token_;
+    std::string  last_session_authorization_;
+
     int create_transaction_calls_ {0};
     int upload_document_calls_    {0};
     int get_transaction_calls_    {0};
     int join_signature_calls_     {0};
     int download_document_calls_  {0};
     int revoke_session_calls_     {0};
+    int set_session_auth_calls_   {0};
+    // -1 até o 1º create_transaction; depois, nº de set_session_auth antes dele.
+    int set_session_auth_before_first_create_ {-1};
 };
 
 }  // namespace bids::platform::test_doubles
