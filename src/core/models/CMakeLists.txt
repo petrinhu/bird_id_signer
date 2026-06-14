@@ -3,7 +3,9 @@
 # Back/models — biblioteca INTERFACE (header-only; sem .cpp).
 #
 # Modelos de domínio do pipeline de assinatura (ADR-001, ADR-005, ADR-006):
-#   flow_state.h        — FlowState + StepError (máquina de estados + erros SAGA)
+#   flow_state.h        — FlowState + StepError (TIPOS da máquina de estados)
+#   flow_state_machine.h — can_transition/next_on_success/is_terminal/is_retryable
+#                          (LÓGICA canônica de transição/retry — Q5(a), F1)
 #   oauth_token.h       — OAuthToken (sessão Bird-ID; move-only; SecureString)
 #   certificate.h       — Certificate (alias + PEM + CN; copiável)
 #   document.h          — Document (path local + DocumentType; copiável)

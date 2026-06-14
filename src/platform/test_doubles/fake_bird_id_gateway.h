@@ -60,6 +60,20 @@ class FakeBirdIdGateway : public IBirdIdGateway {
     };
 
 public:
+    // Captura dos campos NÃO-SECRETOS do último pwd_authorize recebido, para o
+    // teste assertar que o caller (I1/A2) montou o request corretamente.
+    // ADR-006: NUNCA copiamos client_secret/otp aqui — só registramos se estavam
+    // presentes (flag booleana). O segredo permanece no SecureString do request.
+    struct CapturedPwdRequest {
+        std::string client_id;
+        std::string cpf;
+        std::string scope;
+        std::string provider;
+        int         lifetime{0};
+        bool        had_client_secret{false};  // client_secret não-vazio?
+        bool        had_otp{false};             // otp não-vazio?
+    };
+
     // ---- Setters de resposta ------------------------------------------------
 
     // Configura resposta de sucesso para pwd_authorize.
@@ -145,6 +159,12 @@ public:
     [[nodiscard]] int pwd_authorize_call_count() const noexcept {
         return pwd_authorize_calls_;
     }
+    // Campos não-secretos do último pwd_authorize recebido (vazio se nunca
+    // chamado). Para o teste verificar o request montado pelo caller.
+    [[nodiscard]] const std::optional<CapturedPwdRequest>&
+    last_pwd_request() const noexcept {
+        return last_pwd_request_;
+    }
     [[nodiscard]] int sign_hash_call_count() const noexcept {
         return sign_hash_calls_;
     }
@@ -175,6 +195,7 @@ public:
         start_push_error_.reset();
         poll_push_response_.reset();
         poll_push_error_.reset();
+        last_pwd_request_.reset();
         pwd_authorize_calls_          = 0;
         sign_hash_calls_              = 0;
         user_discovery_calls_         = 0;
@@ -186,8 +207,18 @@ public:
     // ---- IBirdIdGateway -----------------------------------------------------
 
     [[nodiscard]] std::expected<PwdAuthorizeResponse, ApiError>
-    pwd_authorize(const PwdAuthorizeRequest& /*request*/) override {
+    pwd_authorize(const PwdAuthorizeRequest& request) override {
         ++pwd_authorize_calls_;
+        // Captura só os campos não-secretos (ADR-006: não copia client_secret/otp).
+        CapturedPwdRequest cap;
+        cap.client_id         = request.client_id;
+        cap.cpf               = request.cpf;
+        cap.scope             = request.scope;
+        cap.provider          = request.provider;
+        cap.lifetime          = request.lifetime;
+        cap.had_client_secret = !request.client_secret.empty();
+        cap.had_otp           = !request.otp.empty();
+        last_pwd_request_ = std::move(cap);
         if (pwd_authorize_error_) {
             return std::unexpected(*pwd_authorize_error_);
         }
@@ -292,6 +323,7 @@ private:
     std::optional<ApiError>                     start_push_error_;
     std::optional<StoredPollResponse>           poll_push_response_;
     std::optional<ApiError>                     poll_push_error_;
+    std::optional<CapturedPwdRequest>           last_pwd_request_;
 
     int pwd_authorize_calls_         {0};
     int sign_hash_calls_             {0};

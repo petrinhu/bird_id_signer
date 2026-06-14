@@ -38,6 +38,7 @@
 #include "core/models/certificate.h"
 #include "core/models/document.h"
 #include "core/models/flow_state.h"
+#include "core/models/flow_state_machine.h"
 #include "core/models/oauth_token.h"
 #include "core/models/transaction_context.h"
 #include "platform/test_doubles/fake_clock.h"
@@ -169,52 +170,19 @@ static_assert(noexcept(std::declval<const OAuthToken&>().is_valid_at(
               "is_valid_at deve ser noexcept (consultado em caminhos quentes)");
 
 // ===========================================================================
-// FlowState — máquina de estados do pipeline de assinatura (ADR-005)
+// FlowState — máquina de estados do pipeline de assinatura (ADR-005, Q5(a))
 // ===========================================================================
 //
-// ACHADO-Q3-1 (incerteza p/ integrador): o enum FlowState NÃO expõe função de
-// transição no produto — a sequência legal vive como COMENTÁRIO no header
-// (flow_state.h) e como lógica espalhada no orquestrador I1 (Mid, ainda não
-// presente nesta árvore de código). Para não inventar API de produção, codifico
-// o contrato documentado AQUI como tabela e valido as transições. Se/quando o
-// Mid expuser um `next()/can_transition()` canônico, ESTE helper deve ser
-// substituído pela chamada real (senão a tabela vira fonte paralela que dpode
-// driftar — DRY). Marcado para o integrador conferir.
+// AUTORIDADE CANÔNICA (resolve ACHADO-Q3-1 via F1/Q5(a)): a regra de transição
+// agora vive no Back, em core/models/flow_state_machine.h, como
+// `bids::core::can_transition(from, to)`. Estes testes CONSOMEM essa fonte única
+// — não há mais helper local `transicao_legal` (que era fonte paralela passível
+// de drift). O orquestrador I1 (Mid) consome a MESMA função. DRY garantido.
 
-// Transição legal conforme o contrato documentado em flow_state.h:
-//   Idle → Authenticating → PreparingTransaction → Uploading → GettingHash
-//        → SigningHash → JoiningSignature → Downloading → Done
-// Regras transversais:
-//   * de QUALQUER estado de trabalho pode-se ir a Error (falha aborta o fluxo);
-//   * Done e Error são terminais (nenhuma transição sai deles, exceto reset
-//     explícito para Idle — um novo fluxo);
-//   * Idle pode reiniciar para Authenticating (novo fluxo).
-[[nodiscard]] bool transicao_legal(FlowState de, FlowState para) {
-    // Reinício de um novo fluxo: qualquer terminal/idle pode voltar a Idle.
-    if (para == FlowState::Idle) {
-        return de == FlowState::Done || de == FlowState::Error ||
-               de == FlowState::Idle;
-    }
-    // Aborto: qualquer estado de TRABALHO (não-terminal, não-Idle) pode ir a Error.
-    if (para == FlowState::Error) {
-        return de != FlowState::Idle && de != FlowState::Done &&
-               de != FlowState::Error;
-    }
-    // Avanço linear do happy path (sucessor imediato).
-    switch (de) {
-        case FlowState::Idle:                 return para == FlowState::Authenticating;
-        case FlowState::Authenticating:       return para == FlowState::PreparingTransaction;
-        case FlowState::PreparingTransaction: return para == FlowState::Uploading;
-        case FlowState::Uploading:            return para == FlowState::GettingHash;
-        case FlowState::GettingHash:          return para == FlowState::SigningHash;
-        case FlowState::SigningHash:          return para == FlowState::JoiningSignature;
-        case FlowState::JoiningSignature:     return para == FlowState::Downloading;
-        case FlowState::Downloading:          return para == FlowState::Done;
-        case FlowState::Done:                 return false;  // terminal
-        case FlowState::Error:                return false;  // terminal
-    }
-    return false;
-}
+using bids::core::can_transition;
+using bids::core::is_retryable;
+using bids::core::is_terminal;
+using bids::core::next_on_success;
 
 TEST(FlowStateMaquina, HappyPathCompletoEhSequenciaDeTransicoesLegais) {
     // O caminho feliz documentado: cada passo é sucessor legal do anterior.
@@ -233,9 +201,42 @@ TEST(FlowStateMaquina, HappyPathCompletoEhSequenciaDeTransicoesLegais) {
 
     // act / assert — cada par consecutivo é uma transição legal
     for (std::size_t i = 0; i + 1 < std::size(caminho); ++i) {
-        EXPECT_TRUE(transicao_legal(caminho[i], caminho[i + 1]))
+        EXPECT_TRUE(can_transition(caminho[i], caminho[i + 1]))
             << "passo " << i << " deveria ser transicao legal";
     }
+}
+
+TEST(FlowStateMaquina, NextOnSuccessSegueOHappyPathSemRamoDeErro) {
+    // next_on_success encadeia o caminho feliz a partir de Authenticating
+    // (Idle tem DOIS sucessores possíveis — Authenticating OU PreparingTransaction
+    // pela sessão reusada — então o início canônico de next_on_success é
+    // Authenticating; o atalho de Idle é decisão do Mid, ver §3.1).
+    EXPECT_EQ(next_on_success(FlowState::Authenticating), FlowState::PreparingTransaction);
+    EXPECT_EQ(next_on_success(FlowState::PreparingTransaction), FlowState::Uploading);
+    EXPECT_EQ(next_on_success(FlowState::Uploading), FlowState::GettingHash);
+    EXPECT_EQ(next_on_success(FlowState::GettingHash), FlowState::SigningHash);
+    EXPECT_EQ(next_on_success(FlowState::SigningHash), FlowState::JoiningSignature);
+    EXPECT_EQ(next_on_success(FlowState::JoiningSignature), FlowState::Downloading);
+    EXPECT_EQ(next_on_success(FlowState::Downloading), FlowState::Done);
+    // Idle começa em Authenticating (início canônico do happy path).
+    EXPECT_EQ(next_on_success(FlowState::Idle), FlowState::Authenticating);
+    // Cada sucessor declarado por next_on_success é, de fato, uma transição legal.
+    const FlowState origens[] = {
+        FlowState::Idle, FlowState::Authenticating, FlowState::PreparingTransaction,
+        FlowState::Uploading, FlowState::GettingHash, FlowState::SigningHash,
+        FlowState::JoiningSignature, FlowState::Downloading,
+    };
+    for (const auto de : origens) {
+        EXPECT_TRUE(can_transition(de, next_on_success(de)))
+            << "next_on_success deve devolver um sucessor legal";
+    }
+}
+
+TEST(FlowStateMaquina, IdlePulaParaPreparingTransactionComSessaoReusada) {
+    // Transição NOVA (§1.3 / ADR-008 / G8): com sessão válida no keyring, o I1
+    // pula Authenticating e abre direto em PreparingTransaction. Sem isto todo
+    // fluxo forçaria re-login mesmo com token válido.
+    EXPECT_TRUE(can_transition(FlowState::Idle, FlowState::PreparingTransaction));
 }
 
 TEST(FlowStateMaquina, QualquerEstadoDeTrabalhoPodeAbortarParaError) {
@@ -253,7 +254,7 @@ TEST(FlowStateMaquina, QualquerEstadoDeTrabalhoPodeAbortarParaError) {
 
     // act / assert
     for (const auto estado : trabalho) {
-        EXPECT_TRUE(transicao_legal(estado, FlowState::Error))
+        EXPECT_TRUE(can_transition(estado, FlowState::Error))
             << "estado de trabalho deveria poder ir a Error";
     }
 }
@@ -262,15 +263,30 @@ TEST(FlowStateMaquina, EstadosTerminaisNaoAvancamNemReabortam) {
     // Done e Error são terminais: não avançam para outro estado de trabalho nem
     // (no caso de Error) re-disparam Error. Só reset explícito a Idle é legal.
     // act / assert — terminais não vão para estados de trabalho
-    EXPECT_FALSE(transicao_legal(FlowState::Done, FlowState::Downloading));
-    EXPECT_FALSE(transicao_legal(FlowState::Done, FlowState::Authenticating));
-    EXPECT_FALSE(transicao_legal(FlowState::Error, FlowState::SigningHash));
-    EXPECT_FALSE(transicao_legal(FlowState::Error, FlowState::Error));
-    EXPECT_FALSE(transicao_legal(FlowState::Done, FlowState::Error));
+    EXPECT_FALSE(can_transition(FlowState::Done, FlowState::Downloading));
+    EXPECT_FALSE(can_transition(FlowState::Done, FlowState::Authenticating));
+    EXPECT_FALSE(can_transition(FlowState::Error, FlowState::SigningHash));
+    EXPECT_FALSE(can_transition(FlowState::Error, FlowState::Error));
+    EXPECT_FALSE(can_transition(FlowState::Done, FlowState::Error));
 
     // reset legal para reiniciar um novo fluxo
-    EXPECT_TRUE(transicao_legal(FlowState::Done, FlowState::Idle));
-    EXPECT_TRUE(transicao_legal(FlowState::Error, FlowState::Idle));
+    EXPECT_TRUE(can_transition(FlowState::Done, FlowState::Idle));
+    EXPECT_TRUE(can_transition(FlowState::Error, FlowState::Idle));
+}
+
+TEST(FlowStateMaquina, IsTerminalReconheceDoneEError) {
+    // is_terminal: autoridade canônica de "estado final" (Done ou Error).
+    EXPECT_TRUE(is_terminal(FlowState::Done));
+    EXPECT_TRUE(is_terminal(FlowState::Error));
+    // estados de trabalho e Idle não são terminais
+    EXPECT_FALSE(is_terminal(FlowState::Idle));
+    EXPECT_FALSE(is_terminal(FlowState::Authenticating));
+    EXPECT_FALSE(is_terminal(FlowState::PreparingTransaction));
+    EXPECT_FALSE(is_terminal(FlowState::Uploading));
+    EXPECT_FALSE(is_terminal(FlowState::GettingHash));
+    EXPECT_FALSE(is_terminal(FlowState::SigningHash));
+    EXPECT_FALSE(is_terminal(FlowState::JoiningSignature));
+    EXPECT_FALSE(is_terminal(FlowState::Downloading));
 }
 
 TEST(FlowStateMaquina, PulosDeEtapaSaoTransicoesIlegais) {
@@ -278,41 +294,51 @@ TEST(FlowStateMaquina, PulosDeEtapaSaoTransicoesIlegais) {
     // assinar sem upload/hash). State-transition: transições fora da ordem são
     // recusadas.
     // act / assert
-    EXPECT_FALSE(transicao_legal(FlowState::Authenticating, FlowState::Downloading));
-    EXPECT_FALSE(transicao_legal(FlowState::PreparingTransaction, FlowState::SigningHash));
-    EXPECT_FALSE(transicao_legal(FlowState::Uploading, FlowState::JoiningSignature));
-    EXPECT_FALSE(transicao_legal(FlowState::Idle, FlowState::Done));
+    EXPECT_FALSE(can_transition(FlowState::Authenticating, FlowState::Downloading));
+    EXPECT_FALSE(can_transition(FlowState::PreparingTransaction, FlowState::SigningHash));
+    EXPECT_FALSE(can_transition(FlowState::Uploading, FlowState::JoiningSignature));
+    EXPECT_FALSE(can_transition(FlowState::Idle, FlowState::Done));
+    // Idle só pula etapa para PreparingTransaction (sessão reusada); não além.
+    EXPECT_FALSE(can_transition(FlowState::Idle, FlowState::Uploading));
+    EXPECT_FALSE(can_transition(FlowState::Idle, FlowState::SigningHash));
     // não se "anda para trás" no happy path
-    EXPECT_FALSE(transicao_legal(FlowState::SigningHash, FlowState::Uploading));
+    EXPECT_FALSE(can_transition(FlowState::SigningHash, FlowState::Uploading));
 }
 
 TEST(FlowStateMaquina, IdlePodeReiniciarParaAuthenticating) {
     // Um novo fluxo começa de Idle → Authenticating.
-    EXPECT_TRUE(transicao_legal(FlowState::Idle, FlowState::Authenticating));
+    EXPECT_TRUE(can_transition(FlowState::Idle, FlowState::Authenticating));
     // Idle parado (sem ação) "permanece" Idle é legal (no-op de reset).
-    EXPECT_TRUE(transicao_legal(FlowState::Idle, FlowState::Idle));
+    EXPECT_TRUE(can_transition(FlowState::Idle, FlowState::Idle));
     // mas Idle não dispara Error (nada em andamento p/ abortar)
-    EXPECT_FALSE(transicao_legal(FlowState::Idle, FlowState::Error));
+    EXPECT_FALSE(can_transition(FlowState::Idle, FlowState::Error));
+}
+
+TEST(FlowStateMaquina, CanTransitionEhNoexcept) {
+    // É chamável em caminho quente e em assert do orquestrador (§3.1).
+    static_assert(noexcept(can_transition(FlowState::Idle, FlowState::Idle)),
+                  "can_transition deve ser noexcept");
+    static_assert(noexcept(next_on_success(FlowState::Idle)),
+                  "next_on_success deve ser noexcept");
+    static_assert(noexcept(is_terminal(FlowState::Idle)),
+                  "is_terminal deve ser noexcept");
+    SUCCEED();
 }
 
 // ===========================================================================
-// StepError / StepErrorKind — política de resiliência (F2b / ADR-005)
+// StepError / StepErrorKind — política de resiliência (F2b / ADR-005, Q5(a))
 // ===========================================================================
 //
-// Contrato (flow_state.h): só Transient e NetworkUnavailable são candidatos a
-// retry; Permanent nunca. Codifico a política aqui (ainda não há helper no
-// produto — ver ACHADO-Q3-2) para travar a classificação que o orquestrador usa.
-
-[[nodiscard]] bool elegivel_a_retry(StepErrorKind kind) {
-    return kind == StepErrorKind::Transient ||
-           kind == StepErrorKind::NetworkUnavailable;
-}
+// AUTORIDADE CANÔNICA (resolve ACHADO-Q3-2 via F1/Q5(a)): a elegibilidade a
+// retry agora é `bids::core::is_retryable(kind)` no Back (flow_state_machine.h).
+// Estes testes consomem essa fonte — não há mais helper local `elegivel_a_retry`.
+// Só Transient e NetworkUnavailable são retриáveis; Permanent nunca.
 
 TEST(StepErrorPolitica, ApenasTransientENetworkUnavailableSaoRetriaveis) {
     // Equivalence partitioning sobre os 3 valores do enum.
-    EXPECT_TRUE(elegivel_a_retry(StepErrorKind::Transient));
-    EXPECT_TRUE(elegivel_a_retry(StepErrorKind::NetworkUnavailable));
-    EXPECT_FALSE(elegivel_a_retry(StepErrorKind::Permanent));
+    EXPECT_TRUE(is_retryable(StepErrorKind::Transient));
+    EXPECT_TRUE(is_retryable(StepErrorKind::NetworkUnavailable));
+    EXPECT_FALSE(is_retryable(StepErrorKind::Permanent));
 }
 
 TEST(StepErrorPolitica, DefaultEhPermanentEPortantoNaoRetriavel) {
@@ -323,7 +349,7 @@ TEST(StepErrorPolitica, DefaultEhPermanentEPortantoNaoRetriavel) {
 
     // act / assert
     EXPECT_EQ(err.kind, StepErrorKind::Permanent);
-    EXPECT_FALSE(elegivel_a_retry(err.kind));
+    EXPECT_FALSE(is_retryable(err.kind));
     EXPECT_FALSE(err.compensatable);  // default: sem compensação inventariada
 }
 
@@ -337,7 +363,13 @@ TEST(StepErrorPolitica, MensagemEhDadoComponivelNaoExcecao) {
     EXPECT_EQ(err.kind, StepErrorKind::Transient);
     EXPECT_EQ(err.message, "timeout no CESS; tentando de novo");
     EXPECT_TRUE(err.compensatable);
-    EXPECT_TRUE(elegivel_a_retry(err.kind));
+    EXPECT_TRUE(is_retryable(err.kind));
+}
+
+TEST(StepErrorPolitica, IsRetryableEhNoexcept) {
+    static_assert(noexcept(is_retryable(StepErrorKind::Transient)),
+                  "is_retryable deve ser noexcept (consultado em caminho quente)");
+    SUCCEED();
 }
 
 // ===========================================================================

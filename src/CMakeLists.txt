@@ -5,15 +5,17 @@
 #   shared/   — vocabulary types neutros (SecureString)
 #   platform/ — Foundation: mecanismos (CurlHttpClient, Logger, Redactor)
 #   core/     — Back: contratos de porta (interfaces/*.h) — INTERFACE lib
-#   app/      — Mid: orquestrador I1 (entra em W4)
+#   app/      — Mid: orquestrador I1 da SAGA (sem gtkmm — ADR-001/004)
 #   ui/       — Front: gtkmm + libadwaita
 #
 # Ordem de add_subdirectory: shared antes de platform (platform linka shared),
-# core antes de app/ui (ambos dependem das interfaces).
+# core antes de app/ui (ambos dependem das interfaces); app antes de ui (a Front
+# instancia o orquestrador).
 
 add_subdirectory(shared)
 add_subdirectory(platform)
 add_subdirectory(core)
+add_subdirectory(app)
 
 add_executable(bird_id_signer
     main.cpp
@@ -40,6 +42,7 @@ target_link_libraries(bird_id_signer PRIVATE
     bird_id_signer_shared
     bird_id_signer_platform
     bird_id_signer_core
+    bird_id_signer_app
     ${GTKMM_LIBRARIES}
     ${LIBADWAITA_LIBRARIES}
     nlohmann_json::nlohmann_json

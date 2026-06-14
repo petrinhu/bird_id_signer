@@ -14,6 +14,11 @@
 #   json_serialization_test.cpp — Q3: bids::json parse defensivo + round-trip (F3/ADR-003).
 #   signature_settings_test.cpp — G9: construtor PURO das opções de assinatura
 #                                 visível (Back / center-bottom / clamp / ADR-013).
+#   sign_flow_contracts_test.cpp — F2: contratos de entrada/evento do I1 (Mid):
+#                                 SignFlowRequest move-only, ProgressEvent sem
+#                                 segredo, SignFlowResult (ADR-001/006).
+#   sign_orchestrator_test.cpp  — F3/F4: esqueleto + etapa de auth da SAGA do I1
+#                                 (Mid), com fakes (F4b) e FakeClock — sem rede.
 #
 # Linka as libs por camada que estão sob teste:
 #   bird_id_signer_shared    → SecureString.
@@ -35,6 +40,8 @@ add_executable(bird_id_signer_tests
     domain_models_test.cpp
     json_serialization_test.cpp
     signature_settings_test.cpp
+    sign_flow_contracts_test.cpp
+    sign_orchestrator_test.cpp
 )
 
 target_link_libraries(bird_id_signer_tests PRIVATE
@@ -44,6 +51,7 @@ target_link_libraries(bird_id_signer_tests PRIVATE
     bird_id_signer_shared
     bird_id_signer_platform
     bird_id_signer_core
+    bird_id_signer_app
 )
 
 include(GoogleTest)
