@@ -19,6 +19,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -75,6 +76,14 @@ public:
     [[nodiscard]] std::expected<void, bids::core::CessError>
     revoke_session(const bids::shared::SecureString& access_token,
                    std::stop_token stop = {}) override;
+
+    // POST /validator-service (C7) — valida assinatura (multipart: type + arquivos).
+    [[nodiscard]] std::expected<bids::core::ValidationResult, bids::core::CessError>
+    validate_signature(bids::core::ValidationType type,
+                       std::string_view signature_path,
+                       bool detached,
+                       std::optional<std::string_view> document_path = std::nullopt,
+                       std::stop_token stop = {}) override;
 
     // POST /signature-service (C1) — cria a transação.
     [[nodiscard]] std::expected<bids::core::CreateTransactionResponse, bids::core::CessError>

@@ -35,6 +35,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace bids::core {
 
@@ -58,6 +59,39 @@ struct HttpError {
     HttpErrorKind kind;
     std::string message;  // detalhe sanitizável; sem segredos/PII (ADR-006)
     int curl_code{0};     // CURLcode bruto para diagnóstico (0 = não aplicável)
+};
+
+// Parte de um formulário multipart/form-data GENÉRICO (C7 — validator-service).
+// O post_multipart de arquivo único (C2/upload) não cobre o /validator-service,
+// que combina um campo de TEXTO (type) com um ou DOIS arquivos (signature, e
+// document só em detached). Em vez de relaxar post_multipart, modelamos cada
+// parte como um sum type explícito (texto OU arquivo), sem flag mágica:
+//   - Text:  campo de formulário com valor inline (ex.: type="CMS"). NÃO é
+//            segredo no caso do validator (só "CMS"/"CAdES"); a implementação
+//            ainda assim não o loga.
+//   - File:  campo de formulário cujo conteúdo é STREAMING de um arquivo do
+//            disco (curl_mime_filedata) — não carrega em RAM (igual ao C2).
+// O `name` é o nome do campo do formulário (ex.: "type", "signature", "document").
+struct MultipartPart {
+    // Conteúdo textual inline da parte (campo de formulário simples).
+    struct Text {
+        std::string value;
+    };
+    // Caminho de um arquivo do disco a ser anexado (streaming, sem carregar em RAM).
+    struct File {
+        std::filesystem::path path;
+    };
+
+    std::string name;                       // nome do campo do formulário
+    std::variant<Text, File> content;       // texto inline OU arquivo (sum type)
+
+    [[nodiscard]] static MultipartPart text(std::string name, std::string value) {
+        return MultipartPart{std::move(name), Text{std::move(value)}};
+    }
+    [[nodiscard]] static MultipartPart file(std::string name,
+                                            std::filesystem::path path) {
+        return MultipartPart{std::move(name), File{std::move(path)}};
+    }
 };
 
 class IHttpClient {
@@ -87,6 +121,19 @@ public:
         std::string_view url,
         const std::filesystem::path& file_path,
         std::string_view field_name,
+        std::span<const std::string> extra_headers = {},
+        std::stop_token stop = {}) = 0;
+
+    // POST multipart/form-data GENÉRICO com N partes (texto e/ou arquivo) —
+    // validação ao CESS (C7 / /validator-service). Generaliza post_multipart (que
+    // é o caso especial de uma única parte File): aqui o caller combina campos de
+    // texto (ex.: type="CMS") com um ou dois arquivos (signature, document). A
+    // implementação faz STREAMING das partes File (não carrega em RAM) e respeita
+    // o stop_token, idêntico ao post_multipart. As partes são apontadas por um
+    // span (vivem na stack do caller durante a chamada).
+    [[nodiscard]] virtual std::expected<HttpResponse, HttpError> post_multipart_form(
+        std::string_view url,
+        std::span<const MultipartPart> parts,
         std::span<const std::string> extra_headers = {},
         std::stop_token stop = {}) = 0;
 

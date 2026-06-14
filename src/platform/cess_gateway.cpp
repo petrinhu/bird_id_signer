@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>     // mkstemp
 #include <filesystem>
+#include <optional>    // std::optional<std::string_view> (document_path em C7)
 #include <span>
 #include <stop_token>  // cancelamento cooperativo ponta-a-ponta (ADR-004/S15)
 #include <string>
@@ -134,6 +135,61 @@ document_type_string(bids::core::DocumentType type) noexcept {
     bids::core::DocumentType type) noexcept {
     using bids::core::DocumentType;
     return type == DocumentType::PdfSignature || type == DocumentType::PAdES;
+}
+
+// ValidationType -> campo "type" do formulário /validator-service (C7). Sum type
+// do domínio mapeado aqui na borda; o resto do código não lida com string mágica.
+[[nodiscard]] std::string_view
+validation_type_string(bids::core::ValidationType type) noexcept {
+    using bids::core::ValidationType;
+    switch (type) {
+        case ValidationType::Cms:   return "CMS";
+        case ValidationType::CAdES: return "CAdES";
+    }
+    // Inalcançável: enum fechado e switch exaustivo (sem default, p/ o compilador
+    // alertar se um membro novo for adicionado). Fallback defensivo mesmo assim.
+    return "CMS";
+}
+
+// Valida um arquivo de ENTRADA na borda (existe / é regular / legível / dentro do
+// teto), espelhando a validação de upload_document (C2). Devolve uma mensagem de
+// erro (reason) quando inválido, ou nullopt quando OK. NUNCA inclui o path na
+// mensagem (pode revelar PII de nome de paciente — ADR-006); só o motivo. `what`
+// nomeia o campo na mensagem (ex.: "arquivo de assinatura"). Usado por C7 para os
+// arquivos signature/document do /validator-service.
+[[nodiscard]] std::optional<std::string>
+check_input_file(std::string_view file_path, std::string_view what,
+                 std::uint64_t max_bytes) {
+    if (file_path.empty()) {
+        return std::string(what) + " com caminho vazio";
+    }
+    const std::filesystem::path path{file_path};
+
+    // status()/file_size() podem falhar (permissão, race); a sobrecarga com
+    // error_code nunca lança — tratamos a falha como "ilegível".
+    std::error_code ec;
+    const auto st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        return std::string(what) + " inexistente ou inacessível";
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        return std::string(what) + " não é um arquivo regular";
+    }
+    const std::uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return "não foi possível ler o tamanho do " + std::string(what);
+    }
+    if (size == 0) {
+        return std::string(what) + " vazio (0 bytes)";
+    }
+    // Teto de tamanho (defense-in-depth anti-DoS — mesmo racional do C2/S5).
+    // Limite inclusivo; comparamos em uint64 (file_size é uintmax_t).
+    if (static_cast<std::uint64_t>(size) > max_bytes) {
+        return std::string(what) + " excede o teto de tamanho permitido (" +
+               std::to_string(static_cast<std::uint64_t>(size)) + " > " +
+               std::to_string(max_bytes) + " bytes)";
+    }
+    return std::nullopt;  // OK
 }
 
 // Scope guard mínimo (RAII) p/ a escrita atômica (C6 write_file_atomic): roda a
@@ -1241,6 +1297,250 @@ CessGateway::download_document(std::string_view tcn, int doc_id,
     }
 
     return {};
+}
+
+// ---------------------------------------------------------------------------
+// validate_signature — POST /validator-service  (C7)
+// ---------------------------------------------------------------------------
+//
+// Valida uma assinatura no CESS via multipart/form-data:
+//   - type      = "CMS" | "CAdES"            (campo de TEXTO)
+//   - signature = <arquivo de assinatura>    (sempre)
+//   - document  = <arquivo original>         (APENAS para assinaturas DETACHED)
+// Resposta 200 (toleramos TODA a família 2xx):
+//   { "status": <bool>,
+//     "detail": { "signature": {status,code,message}, "date": {...},
+//                 "crl": {...}, "trust": {...} } }
+//
+// Validação de BORDA (fail-fast, ANTES de qualquer HTTP):
+//   * detached SEM document_path → recusa local (status 0), sem rede;
+//   * cada arquivo informado (signature; document quando detached) precisa
+//     existir / ser regular / não-vazio / dentro do teto (anti-DoS, mesmo teto do
+//     upload C2). Caso contrário, recusa local sem tocar a rede.
+//
+// AUTH (decisão de contrato): o exemplo do /validator-service em CLAUDE.md §7 NÃO
+// envia Authorization (a validação é uma checagem pública da integridade). Por
+// isso NÃO anexamos auth_header() aqui — só "Accept: application/json". Se a
+// homologação exigir credencial neste endpoint, basta acrescentar auth_header()
+// ao array de headers (ponto único de mudança documentado).
+//
+// ADR-006: NUNCA logamos path/conteúdo dos arquivos (PII de nome de paciente) nem
+// o corpo da resposta cru; só metadados de contrato (type, detached, overall).
+std::expected<bids::core::ValidationResult, CessError>
+CessGateway::validate_signature(bids::core::ValidationType type,
+                                std::string_view signature_path,
+                                bool detached,
+                                std::optional<std::string_view> document_path,
+                                std::stop_token stop) {
+    // --- Validação de borda (fail-fast) --------------------------------------
+    // Assinatura DETACHED separa a assinatura do documento; sem o documento
+    // original, o CESS não tem o que validar contra. Exigimos document_path.
+    if (detached && !document_path) {
+        CessError err = local_error(
+            "validate_signature",
+            "assinatura detached exige o documento original");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // Arquivo de assinatura: sempre obrigatório e validado.
+    if (auto bad = check_input_file(signature_path, "arquivo de assinatura",
+                                    max_upload_bytes_)) {
+        CessError err = local_error("validate_signature", *bad);
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // Documento original: validado SOMENTE quando detached (é quando ele é
+    // enviado). Para attached, document_path é ignorado (mesmo se fornecido).
+    if (detached) {
+        if (auto bad = check_input_file(*document_path, "documento original",
+                                        max_upload_bytes_)) {
+            CessError err = local_error("validate_signature", *bad);
+            if (logger_) logger_->error(err.message);
+            return std::unexpected(std::move(err));
+        }
+    }
+
+    if (logger_) {
+        // type/detached são metadados de contrato (não-segredo). O path/conteúdo
+        // dos arquivos NÃO entra no log (PII de doc médico — ADR-006).
+        logger_->info(Redactor::sanitize(
+            "validate_signature: validando assinatura no CESS (type=" +
+            std::string(validation_type_string(type)) +
+            ", detached=" + (detached ? "true" : "false") + ")"));
+    }
+
+    // --- Monta o multipart ---------------------------------------------------
+    // Partes: campo de texto "type" + arquivo "signature" (+ "document" se
+    // detached). A implementação do IHttpClient faz STREAMING dos arquivos.
+    std::vector<bids::core::MultipartPart> parts;
+    parts.reserve(detached ? 3u : 2u);
+    parts.push_back(bids::core::MultipartPart::text(
+        "type", std::string(validation_type_string(type))));
+    parts.push_back(bids::core::MultipartPart::file(
+        "signature", std::filesystem::path{signature_path}));
+    if (detached) {
+        parts.push_back(bids::core::MultipartPart::file(
+            "document", std::filesystem::path{*document_path}));
+    }
+
+    const std::string url = endpoint(base_url_, "/validator-service");
+
+    // SEM Authorization (ver nota de contrato acima). Accept explícito; o
+    // Content-Type do multipart é injetado pela implementação.
+    std::array<std::string, 1> headers{"Accept: application/json"};
+
+    // S15: repassa o stop_token ao transporte (cancelamento cooperativo, ADR-004).
+    auto res = http_->post_multipart_form(
+        url, std::span<const bids::core::MultipartPart>(parts),
+        std::span<const std::string>(headers), std::move(stop));
+    if (!res) {
+        CessError err = transport_error(res.error(), "validate_signature");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    const HttpResponse& resp = *res;
+    if (!is_success(resp.status_code)) {
+        CessError err = http_status_error(resp, "validate_signature");
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // --- Parse defensivo da resposta 2xx -------------------------------------
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
+    if (!parsed) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("validate_signature: resposta JSON "
+                                         "inválida: " + parsed.error()),
+                      diag_body(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // "status" de topo é obrigatório (o veredito geral). Ausência/tipo errado =>
+    // contrato quebrado, falha cedo (fail-secure: não inventar "válido").
+    auto overall = bids::json::get_bool(*parsed, "status");
+    if (!overall) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("validate_signature: " + overall.error()),
+                      diag_body(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    bids::core::ValidationResult out;
+    out.overall_status = *overall;
+
+    // "detail" é o objeto com os quatro eixos. Obrigatório (sem ele não há o que
+    // reportar). Cada eixo (signature/date/crl/trust) é tolerante: ausente fica
+    // com o default (status=false, code=0, message="") — fail-secure. Um eixo
+    // PRESENTE com campo de tipo errado é contrato quebrado (get_* falha).
+    auto detail = bids::json::get_object(*parsed, "detail");
+    if (!detail) {
+        CessError err{resp.status_code,
+                      Redactor::sanitize("validate_signature: " + detail.error()),
+                      diag_body(resp.body)};
+        if (logger_) logger_->error(err.message);
+        return std::unexpected(std::move(err));
+    }
+
+    // Parser local de UM eixo (signature/date/crl/trust). Eixo ausente => default
+    // (não-válido, silencioso-mas-seguro). Eixo presente: status/code/message são
+    // tolerantes individualmente (ausência vira default; tipo errado quando
+    // presente vira erro de parse). Devolve CessError em contrato quebrado.
+    auto parse_check =
+        [&](std::string_view key) -> std::expected<bids::core::ValidationCheck,
+                                                    CessError> {
+        bids::core::ValidationCheck chk;
+        const auto it = detail->find(key);
+        if (it == detail->end() || it->is_null()) {
+            return chk;  // eixo ausente: default fail-secure
+        }
+        if (!it->is_object()) {
+            return std::unexpected(CessError{
+                resp.status_code,
+                Redactor::sanitize("validate_signature: detail." +
+                                   std::string(key) + " não é um objeto"),
+                diag_body(resp.body)});
+        }
+        const nlohmann::json& obj = *it;
+        if (obj.contains("status")) {
+            auto s = bids::json::get_bool(obj, "status");
+            if (!s) {
+                return std::unexpected(CessError{
+                    resp.status_code,
+                    Redactor::sanitize("validate_signature: detail." +
+                                       std::string(key) + ": " + s.error()),
+                    diag_body(resp.body)});
+            }
+            chk.status = *s;
+        }
+        if (obj.contains("code")) {
+            auto c = bids::json::get_int(obj, "code");
+            if (!c) {
+                return std::unexpected(CessError{
+                    resp.status_code,
+                    Redactor::sanitize("validate_signature: detail." +
+                                       std::string(key) + ": " + c.error()),
+                    diag_body(resp.body)});
+            }
+            chk.code = *c;
+        }
+        // message é metadado do CESS (ex.: "CRL is valid") — opcional; ausência
+        // vira "". Sanitizamos como defense-in-depth (não deveria ter segredo).
+        auto m = bids::json::get_opt_string(obj, "message");
+        if (!m) {
+            return std::unexpected(CessError{
+                resp.status_code,
+                Redactor::sanitize("validate_signature: detail." +
+                                   std::string(key) + ": " + m.error()),
+                diag_body(resp.body)});
+        }
+        chk.message = Redactor::sanitize(m->value_or(std::string{}));
+        return chk;
+    };
+
+    if (auto c = parse_check("signature"); c) {
+        out.signature = std::move(*c);
+    } else {
+        if (logger_) logger_->error(c.error().message);
+        return std::unexpected(std::move(c).error());
+    }
+    if (auto c = parse_check("date"); c) {
+        out.date = std::move(*c);
+    } else {
+        if (logger_) logger_->error(c.error().message);
+        return std::unexpected(std::move(c).error());
+    }
+    if (auto c = parse_check("crl"); c) {
+        out.crl = std::move(*c);
+    } else {
+        if (logger_) logger_->error(c.error().message);
+        return std::unexpected(std::move(c).error());
+    }
+    if (auto c = parse_check("trust"); c) {
+        out.trust = std::move(*c);
+    } else {
+        if (logger_) logger_->error(c.error().message);
+        return std::unexpected(std::move(c).error());
+    }
+
+    if (logger_) {
+        // Metadados de contrato (não-segredo): overall + status por eixo. As
+        // mensagens dos eixos NÃO entram no log (já são curtas, mas mantemos a
+        // disciplina de só logar booleanos/contagem).
+        logger_->info(Redactor::sanitize(
+            "validate_signature: validação concluída (overall=" +
+            std::string(out.overall_status ? "true" : "false") +
+            ", signature=" + (out.signature.status ? "true" : "false") +
+            ", date=" + (out.date.status ? "true" : "false") +
+            ", crl=" + (out.crl.status ? "true" : "false") +
+            ", trust=" + (out.trust.status ? "true" : "false") + ")"));
+    }
+
+    return out;
 }
 
 }  // namespace bids::platform

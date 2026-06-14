@@ -155,6 +155,39 @@ struct JoinSignatureRequest {
     JoinSignatureRequest& operator=(const JoinSignatureRequest&) = delete;
 };
 
+// ---- validate_signature (C7) ----------------------------------------------
+
+// Tipo de validação aceito pelo CESS no POST /validator-service. Sum type
+// explícito em vez de string mágica: o chamador escolhe Cms/CAdES e a
+// implementação (C7) mapeia para o campo "type" do formulário ("CMS"/"CAdES").
+enum class ValidationType {
+    Cms,    // "CMS"
+    CAdES,  // "CAdES"
+};
+
+// Resultado de UM dos quatro eixos de validação do CESS (signature/date/crl/
+// trust). Espelha o objeto retornado em detail.<eixo>: { status, code, message }.
+// `code`/`message` são metadados de diagnóstico do CESS (não-segredo); message é
+// sanitizada na borda como defense-in-depth (ADR-006).
+struct ValidationCheck {
+    bool status{false};   // true = eixo íntegro/válido
+    int code{0};          // código numérico do CESS (ex.: 1185) — 0 se ausente
+    std::string message;  // mensagem do CESS (ex.: "CRL is valid") — "" se ausente
+};
+
+// Resultado completo da validação (POST /validator-service). overall_status é o
+// "status" de topo (true = tudo íntegro); os quatro eixos detalham o porquê.
+// NÃO substitui a validação oficial do ITI (apenas a checagem do CESS) — ver
+// CLAUDE.md §7. Eixos ausentes no corpo ficam com o default (status=false,
+// code=0, message="") — fail-secure: ausência não vira "válido" silencioso.
+struct ValidationResult {
+    bool overall_status{false};
+    ValidationCheck signature;  // detail.signature
+    ValidationCheck date;       // detail.date
+    ValidationCheck crl;        // detail.crl
+    ValidationCheck trust;      // detail.trust
+};
+
 // ---------------------------------------------------------------------------
 
 class ICessGateway {
@@ -229,6 +262,27 @@ public:
     [[nodiscard]] virtual std::expected<void, CessError>
     revoke_session(const SecureString& access_token,
                    std::stop_token stop = {}) = 0;
+
+    // POST /validator-service (C7). Valida uma assinatura no CESS (multipart):
+    // campo de texto `type` (Cms/CAdES), arquivo `signature` e — APENAS para
+    // assinaturas DETACHED — o arquivo `document` original. Devolve o
+    // ValidationResult parseado (overall + 4 eixos). NÃO substitui a validação
+    // oficial do ITI (CLAUDE.md §7).
+    //
+    // Validação de borda (fail-fast, SEM HTTP): para uma assinatura DETACHED,
+    // document_path é OBRIGATÓRIO — a implementação recusa com CessError local
+    // (status 0) se ausente. O exemplo do contrato NÃO envia Authorization neste
+    // endpoint; a implementação documenta a decisão (ver cess_gateway.cpp).
+    //
+    // `detached` distingue o caso: o chamador sabe se a assinatura é destacada
+    // (CMS-detached/CAdES-detached) — só então o `document` original é exigido e
+    // enviado. Para attached, document_path é ignorado.
+    [[nodiscard]] virtual std::expected<ValidationResult, CessError>
+    validate_signature(ValidationType type,
+                       std::string_view signature_path,
+                       bool detached,
+                       std::optional<std::string_view> document_path = std::nullopt,
+                       std::stop_token stop = {}) = 0;
 
 protected:
     ICessGateway() = default;

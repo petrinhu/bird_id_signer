@@ -77,6 +77,7 @@ using bids::core::HttpErrorKind;
 using bids::core::HttpResponse;
 using bids::core::JoinSignatureRequest;
 using bids::core::SignatureSettings;
+using bids::core::ValidationType;
 using bids::platform::CessGateway;
 using bids::platform::ILogger;
 using bids::platform::LogLevel;
@@ -2642,6 +2643,590 @@ TEST(CessStopTokenPropagation, RevokeSessionRepassaStopTokenAoHttp) {
     ASSERT_EQ(h.http->calls().size(), 1u);
     EXPECT_TRUE(h.http->calls().front().stop_possible())
         << "revoke_session (POST) deve repassar o stop_token";
+}
+
+// ===========================================================================
+// validate_signature — POST /validator-service  (C7)
+// ===========================================================================
+//
+// Valida uma assinatura no CESS via multipart/form-data:
+//   - type      = "CMS" | "CAdES"            (campo de TEXTO)
+//   - signature = <arquivo de assinatura>    (sempre)
+//   - document  = <arquivo original>         (APENAS para assinaturas DETACHED)
+// Resposta 2xx (tolera 200 E 201):
+//   { "status": <bool>,
+//     "detail": { "signature": {status,code,message}, "date": {...},
+//                 "crl": {...}, "trust": {...} } }
+//
+// O FakeHttpClient captura cada parte do multipart-form em forma asserível
+// (Call::form_parts: texto "nome=valor"; arquivo "nome@path") — então os testes
+// verificam type/signature/document sem expor o variant. A borda valida os
+// arquivos (existe/regular/não-vazio/teto) e, para DETACHED, exige o document
+// original ANTES de qualquer HTTP (fail-fast). NÃO substitui a validação ITI.
+//
+// Decisão de contrato (documentada na impl): o /validator-service do CLAUDE.md §7
+// NÃO leva Authorization; por isso o gateway NÃO anexa auth_header() aqui. Os
+// testes abaixo travam essa decisão (NaoEnviaAuthorizationHeader).
+
+// Resposta verde mínima e válida (todos os eixos status=true). Espelha o contrato.
+constexpr char kValidatorBodyVerde[] = R"({
+  "status": true,
+  "detail": {
+    "signature": { "status": true, "code": 1185, "message": "All digital signatures of the document are intact" },
+    "date":      { "status": true, "code": 1187, "message": "Date of certificate is valid" },
+    "crl":       { "status": true, "code": 1191, "message": "CRL is valid" },
+    "trust":     { "status": true, "code": 1189, "chain": "Chain of certificate is trusted" }
+  }
+})";
+
+// Fixture: tmpdir único por teste (espelha CessUpload/CessDownload). Cria os
+// arquivos REAIS de assinatura/documento que a borda valida antes do HTTP.
+class CessValidate : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = fs::temp_directory_path() /
+               ("bids_validate_test_" +
+                std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+        fs::create_directories(dir_);
+    }
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);  // best-effort; não falha o teste
+    }
+
+    // Cria um arquivo com `n` bytes 'A' e devolve o caminho.
+    [[nodiscard]] fs::path make_file(const std::string& name, std::size_t n) {
+        const fs::path p = dir_ / name;
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        const std::string chunk(n, 'A');
+        out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        out.close();
+        return p;
+    }
+
+    fs::path dir_;
+};
+
+TEST_F(CessValidate, MontaPostMultipartFormParaValidatorServiceComType) {
+    // URL = /validator-service; método POST_MULTIPART_FORM; parte de texto
+    // "type=CMS" e parte de arquivo "signature@<path>". ATTACHED (sem document).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 256);
+
+    // act — attached: detached=false, sem document
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_MULTIPART_FORM");
+    EXPECT_EQ(call.url, "http://cess.local/validator-service");
+    EXPECT_TRUE(call.has_form_part("type=CMS"));
+    EXPECT_TRUE(call.has_form_part("signature@" + sig.string()));
+}
+
+TEST_F(CessValidate, TypeCAdESMapeiaParaStringCAdES) {
+    // ValidationType::CAdES -> campo "type=CAdES" (sum type, sem string mágica).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::CAdES, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(h.http->calls().front().has_form_part("type=CAdES"));
+}
+
+TEST_F(CessValidate, AttachedNaoEnviaParteDocument) {
+    // Para attached, o documento original NÃO é enviado (a assinatura o embute).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert — só 2 partes (type + signature); nenhuma parte "document@...".
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& parts = h.http->calls().front().form_parts;
+    ASSERT_EQ(parts.size(), 2u) << "attached: apenas type + signature";
+    for (const auto& p : parts) {
+        EXPECT_EQ(p.rfind("document@", 0), std::string::npos)
+            << "attached não deve enviar a parte document";
+    }
+}
+
+TEST_F(CessValidate, DetachedEnviaParteDocumentComArquivoOriginal) {
+    // Para detached, o documento original VAI no multipart (parte "document@path").
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+    const fs::path doc = make_file("original.pdf", 128);
+
+    // act — detached + document
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/true, doc.string());
+
+    // assert — 3 partes: type + signature + document
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.form_parts.size(), 3u);
+    EXPECT_TRUE(call.has_form_part("type=CMS"));
+    EXPECT_TRUE(call.has_form_part("signature@" + sig.string()));
+    EXPECT_TRUE(call.has_form_part("document@" + doc.string()));
+}
+
+TEST_F(CessValidate, ParseiaStatusGeralEOsQuatroEixosVerdes) {
+    // O objetivo de C7: overall_status + os 4 eixos (signature/date/crl/trust) com
+    // status/code/message. Corpo verde → tudo true, com os códigos do contrato.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->overall_status);
+    EXPECT_TRUE(res->signature.status);
+    EXPECT_EQ(res->signature.code, 1185);
+    EXPECT_EQ(res->signature.message,
+              "All digital signatures of the document are intact");
+    EXPECT_TRUE(res->date.status);
+    EXPECT_EQ(res->date.code, 1187);
+    EXPECT_TRUE(res->crl.status);
+    EXPECT_EQ(res->crl.code, 1191);
+    EXPECT_TRUE(res->trust.status);
+    EXPECT_EQ(res->trust.code, 1189);
+}
+
+TEST_F(CessValidate, TrustComChainSemMessageTemMessageVazia) {
+    // No contrato §7 o eixo "trust" traz "chain" (não "message"). O parser lê
+    // "message" (opcional → ""); "chain" não é mapeado. Documenta que trust.message
+    // fica vazio nesse caso — NÃO é erro (o eixo é válido, só sem message).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->trust.status);
+    EXPECT_TRUE(res->trust.message.empty())
+        << "trust usa 'chain' no contrato; message ausente vira \"\" (não erro)";
+}
+
+TEST_F(CessValidate, CorpoVermelhoParseiaOverallFalseEEixosFalse) {
+    // Assinatura inválida: status geral false e eixos com status false + mensagem.
+    // O parser deve refletir fielmente (não confundir false com erro de parse).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({
+      "status": false,
+      "detail": {
+        "signature": { "status": false, "code": 1186, "message": "signature broken" },
+        "date":      { "status": true,  "code": 1187, "message": "date ok" },
+        "crl":       { "status": false, "code": 1192, "message": "CRL invalid" },
+        "trust":     { "status": false, "code": 1190, "message": "chain not trusted" }
+      }
+    })"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(res->overall_status);
+    EXPECT_FALSE(res->signature.status);
+    EXPECT_EQ(res->signature.code, 1186);
+    EXPECT_EQ(res->signature.message, "signature broken");
+    EXPECT_TRUE(res->date.status);
+    EXPECT_FALSE(res->crl.status);
+    EXPECT_FALSE(res->trust.status);
+}
+
+TEST_F(CessValidate, EixoAusenteFicaComDefaultFalseFailSecure) {
+    // detail SEM o eixo "crl": o eixo ausente vira default (status=false, code=0,
+    // message="") — fail-secure: ausência NÃO vira "válido" silencioso. Os eixos
+    // presentes são parseados normalmente.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({
+      "status": true,
+      "detail": {
+        "signature": { "status": true, "code": 1185, "message": "ok" },
+        "date":      { "status": true, "code": 1187, "message": "ok" },
+        "trust":     { "status": true, "code": 1189, "message": "ok" }
+      }
+    })"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert — crl ausente vira default
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->signature.status);
+    EXPECT_FALSE(res->crl.status) << "eixo ausente: default fail-secure (false)";
+    EXPECT_EQ(res->crl.code, 0);
+    EXPECT_TRUE(res->crl.message.empty());
+}
+
+TEST_F(CessValidate, ToleraStatus200ComoSucesso) {
+    // O contrato do /validator-service responde 200. Aceito como sucesso (2xx).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "200 deve ser aceito como sucesso (2xx)";
+    EXPECT_TRUE(res->overall_status);
+}
+
+TEST_F(CessValidate, ToleraStatus201ComoSucesso) {
+    // Tolerância 2xx (nota de contrato do CESS): um 201 também é sucesso — a porta
+    // não compara status == 200.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << "201 deve ser aceito como sucesso (2xx)";
+    EXPECT_TRUE(res->overall_status);
+}
+
+TEST_F(CessValidate, DetachedSemDocumentRecusaSemChamarHttp) {
+    // Borda (fail-fast): assinatura DETACHED sem o documento original → recusa
+    // local (status 0), SEM emitir HTTP. document_path ausente.
+    // arrange
+    Harness h;
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act — detached=true mas SEM document_path
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/true);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty())
+        << "detached sem documento não deve emitir HTTP";
+    EXPECT_THAT(res.error().message, HasSubstr("detached"));
+}
+
+TEST_F(CessValidate, SignatureInexistenteRecusaSemChamarHttp) {
+    // Borda: arquivo de assinatura inexistente → recusa local (status 0), sem HTTP.
+    // arrange
+    Harness h;
+    const fs::path missing = dir_ / "nao_existe.p7s";
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, missing.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessValidate, SignatureVaziaRecusaSemChamarHttp) {
+    // Borda: assinatura de 0 bytes não tem o que validar → recusa local, sem HTTP.
+    // arrange
+    Harness h;
+    const fs::path empty = make_file("vazia.p7s", 0);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, empty.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+}
+
+TEST_F(CessValidate, DocumentDetachedInexistenteRecusaSemChamarHttp) {
+    // Borda: detached com document_path que não existe → recusa local, sem HTTP.
+    // (a assinatura existe; o documento original é que falta no disco).
+    // arrange
+    Harness h;
+    const fs::path sig = make_file("assinatura.p7s", 64);
+    const fs::path missing_doc = dir_ / "nao_existe.pdf";
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/true,
+                                            missing_doc.string());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_TRUE(h.http->calls().empty());
+    EXPECT_THAT(res.error().message, HasSubstr("documento"));
+}
+
+TEST_F(CessValidate, AttachedComDocumentPathFornecidoIgnoraODocumento) {
+    // Para attached, document_path (se fornecido) é IGNORADO — não vai no multipart
+    // nem é validado. Documenta o comportamento (o arquivo nem precisa existir).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+    const fs::path inexistente = dir_ / "nem_existe.pdf";  // não criado
+
+    // act — attached + document_path qualquer
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false,
+                                            inexistente.string());
+
+    // assert — sucesso (document ignorado) e sem parte document no multipart
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& parts = h.http->calls().front().form_parts;
+    EXPECT_EQ(parts.size(), 2u) << "attached ignora document_path";
+    for (const auto& p : parts) {
+        EXPECT_EQ(p.rfind("document@", 0), std::string::npos);
+    }
+}
+
+TEST_F(CessValidate, Status400ViraCessErrorComStatusPreservado) {
+    // CESS recusa a validação (ex.: tipo inválido) → erro de aplicação com status.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{400, R"({"error":"bad type"})"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 400);
+}
+
+TEST_F(CessValidate, Status500ViraCessErrorComStatusPreservado) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{500, R"({"error":"boom"})"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 500);
+}
+
+TEST_F(CessValidate, HttpErrorDeTransporteViraCessErrorStatusZero) {
+    // Rede indisponível durante a validação → CessError pré-HTTP (status 0).
+    // arrange
+    Harness h;
+    h.http->push_error(HttpError{HttpErrorKind::Network, "host inalcancavel", 7});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 0);
+    EXPECT_FALSE(res.error().message.empty());
+}
+
+TEST_F(CessValidate, Sucesso2xxComJsonMalformadoViraCessError) {
+    // Parse defensivo (fail-secure): 2xx com corpo que não é JSON → erro cedo.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, "<<< nao json >>>"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+}
+
+TEST_F(CessValidate, Sucesso2xxSemStatusObrigatorioViraCessError) {
+    // "status" de topo é o veredito geral — obrigatório. 2xx com JSON válido mas
+    // sem status é contrato quebrado → falha cedo (fail-secure: não inventar válido).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({"detail":{}})"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("status"));
+}
+
+TEST_F(CessValidate, Sucesso2xxSemDetailObrigatorioViraCessError) {
+    // "detail" (os 4 eixos) é obrigatório. 2xx sem detail → falha cedo (fail-secure).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({"status":true})"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, HasSubstr("detail"));
+}
+
+TEST_F(CessValidate, EixoComStatusDeTipoErradoViraCessError) {
+    // Um eixo PRESENTE com campo de tipo errado (status não-booleano) é contrato
+    // quebrado → erro (get_bool falha). Não silenciamos campo malformado.
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, R"({
+      "status": true,
+      "detail": { "signature": { "status": "sim", "code": 1185 } }
+    })"});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+}
+
+TEST_F(CessValidate, NaoEnviaAuthorizationHeader) {
+    // Decisão de contrato (CLAUDE.md §7): o /validator-service NÃO leva
+    // Authorization. Mesmo com sessão setada, o gateway NÃO deve anexar o header de
+    // auth nesta chamada (só "Accept: application/json").
+    // arrange
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, /*logger=*/nullptr, kBaseUrl};
+    gw.set_session_auth(SecureString{std::string_view{"tk"}}, "VCSchema QUJD");
+    http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = gw.validate_signature(ValidationType::Cms, sig.string(),
+                                     /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    const auto& call = http->calls().front();
+    EXPECT_FALSE(call.has_header_containing("Authorization"))
+        << "/validator-service não deve receber Authorization (contrato §7)";
+}
+
+TEST_F(CessValidate, ParseiaCorpoEspelhandoAFixtureVerde) {
+    // Sanidade com a fixture canônica validator_response.json (single source of
+    // truth — Q5c). Garante que extraímos overall + os 4 eixos do payload de
+    // referência sem derivar do inline.
+    // arrange
+    Harness h;
+    h.http->push_response(
+        HttpResponse{200, bids::test::load_fixture("validator_response.json")});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_TRUE(res->overall_status);
+    EXPECT_TRUE(res->signature.status);
+    EXPECT_EQ(res->signature.code, 1185);
+    EXPECT_TRUE(res->date.status);
+    EXPECT_TRUE(res->crl.status);
+    EXPECT_TRUE(res->trust.status);
+}
+
+TEST_F(CessValidate, ConteudoDosArquivosNaoVazaNoLog) {
+    // ADR-006: o path dos arquivos (pode revelar PII no nome) JAMAIS vai no log; só
+    // metadados (type/detached/overall). Aqui o nome do arquivo de assinatura tem
+    // um marcador improvável que NÃO pode aparecer em nenhuma mensagem logada.
+    // arrange
+    CapturingLogger log;
+    auto http = std::make_shared<FakeHttpClient>();
+    CessGateway gw{http, &log, kBaseUrl};
+    http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("PACIENTE-FULANO-SIG-12345.p7s", 64);
+
+    // act
+    auto res = gw.validate_signature(ValidationType::Cms, sig.string(),
+                                     /*detached=*/false);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_FALSE(log.contains("PACIENTE-FULANO-SIG-12345"))
+        << "o path/nome do arquivo (PII) JAMAIS pode aparecer no log (ADR-006)";
+}
+
+TEST_F(CessValidate, RepassaStopTokenAoHttp) {
+    // S15 (ADR-004): o stop_token do chamador chega à camada HTTP (cancelamento
+    // cooperativo de uma validação em curso — uploads de doc grande p/ validar).
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{200, kValidatorBodyVerde});
+    const fs::path sig = make_file("assinatura.p7s", 64);
+    std::stop_source src;
+
+    // act
+    auto res = h.gateway.validate_signature(ValidationType::Cms, sig.string(),
+                                            /*detached=*/false, std::nullopt,
+                                            src.get_token());
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_MULTIPART_FORM");
+    EXPECT_TRUE(call.stop_possible())
+        << "validate_signature (C7) deve repassar o stop_token ao HTTP";
 }
 
 }  // namespace

@@ -29,11 +29,16 @@ class FakeHttpClient : public bids::core::IHttpClient {
 public:
     // Registro de uma chamada realizada ao fake.
     struct Call {
-        std::string method;  // "GET", "POST_JSON", "POST_MULTIPART"
+        std::string method;  // "GET","POST_JSON","POST_MULTIPART","POST_MULTIPART_FORM"
         std::string url;
         std::string body;    // preenchido em POST_JSON (body JSON serializado)
         // POST_MULTIPART: file_path.string() gravado em body por conveniência
         std::string field;   // POST_MULTIPART: field_name do formulário (ex.: "document")
+        // POST_MULTIPART_FORM (C7): uma entrada por parte, em forma asserível —
+        // texto vira "<nome>=<valor>" (ex.: "type=CMS"); arquivo vira
+        // "<nome>@<path>" (ex.: "signature@/tmp/sig.p7s"). Mantém o teste capaz de
+        // verificar nomes/valores/paths sem expor o std::variant interno.
+        std::vector<std::string> form_parts;
         // Cópia dos extra_headers passados (linha-a-linha, ex.: "Authorization: ...").
         // Aditivo (S13): permite asserir o header escolhido sem refatorar o fake; os
         // casos antigos que não inspecionam headers seguem inalterados.
@@ -74,6 +79,18 @@ public:
             }
             return false;
         }
+
+        // true se ALGUMA parte do multipart-form capturada é EXATAMENTE `part`
+        // (ex.: "type=CMS", "signature@/tmp/x.p7s"). Conveniência p/ os testes do
+        // C7 (validate_signature) asserirem nomes/valores/paths das partes.
+        [[nodiscard]] bool has_form_part(std::string_view part) const {
+            for (const auto& fp : form_parts) {
+                if (fp == part) {
+                    return true;
+                }
+            }
+            return false;
+        }
     };
 
     // Enfileira uma resposta bem-sucedida para a próxima chamada.
@@ -103,7 +120,7 @@ public:
     get(std::string_view url,
         std::span<const std::string> extra_headers = {},
         std::stop_token stop = {}) override {
-        calls_.push_back(Call{"GET", std::string(url), {}, {},
+        calls_.push_back(Call{"GET", std::string(url), {}, {}, {},
                               copy_headers(extra_headers), std::move(stop)});
         return dequeue();
     }
@@ -114,7 +131,8 @@ public:
               std::span<const std::string> extra_headers = {},
               std::stop_token stop = {}) override {
         calls_.push_back(Call{"POST_JSON", std::string(url), std::string(body),
-                              {}, copy_headers(extra_headers), std::move(stop)});
+                              {}, {}, copy_headers(extra_headers),
+                              std::move(stop)});
         return dequeue();
     }
 
@@ -125,8 +143,31 @@ public:
                    std::span<const std::string> extra_headers = {},
                    std::stop_token stop = {}) override {
         calls_.push_back(Call{"POST_MULTIPART", std::string(url),
-                              file_path.string(), std::string(field_name),
+                              file_path.string(), std::string(field_name), {},
                               copy_headers(extra_headers), std::move(stop)});
+        return dequeue();
+    }
+
+    [[nodiscard]] std::expected<bids::core::HttpResponse, bids::core::HttpError>
+    post_multipart_form(std::string_view url,
+                        std::span<const bids::core::MultipartPart> parts,
+                        std::span<const std::string> extra_headers = {},
+                        std::stop_token stop = {}) override {
+        Call c{"POST_MULTIPART_FORM", std::string(url), {}, {}, {},
+               copy_headers(extra_headers), std::move(stop)};
+        // Serializa cada parte em forma asserível (texto "nome=valor"; arquivo
+        // "nome@path"). O fake não envia nada — só registra o que receberia.
+        for (const bids::core::MultipartPart& p : parts) {
+            if (const auto* txt =
+                    std::get_if<bids::core::MultipartPart::Text>(&p.content)) {
+                c.form_parts.push_back(p.name + "=" + txt->value);
+            } else {
+                const auto& file =
+                    std::get<bids::core::MultipartPart::File>(p.content);
+                c.form_parts.push_back(p.name + "@" + file.path.string());
+            }
+        }
+        calls_.push_back(std::move(c));
         return dequeue();
     }
 

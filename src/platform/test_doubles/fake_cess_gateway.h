@@ -30,6 +30,8 @@ using bids::core::ICessGateway;
 using bids::core::JoinSignatureRequest;
 using bids::core::TransactionStatus;
 using bids::core::UploadResult;
+using bids::core::ValidationResult;
+using bids::core::ValidationType;
 using bids::shared::SecureString;
 
 class FakeCessGateway : public ICessGateway {
@@ -118,6 +120,15 @@ public:
         revoke_session_error_ = std::move(e);
     }
 
+    void set_validate_signature_response(ValidationResult r) {
+        validate_signature_response_ = std::move(r);
+        validate_signature_error_.reset();
+    }
+    void set_validate_signature_error(CessError e) {
+        validate_signature_error_ = std::move(e);
+        validate_signature_response_.reset();
+    }
+
     // ---- set_session_auth: observabilidade (S13) ----------------------------
 
     // Quantas vezes set_session_auth foi chamado.
@@ -167,6 +178,9 @@ public:
     [[nodiscard]] int revoke_session_call_count() const noexcept {
         return revoke_session_calls_;
     }
+    [[nodiscard]] int validate_signature_call_count() const noexcept {
+        return validate_signature_calls_;
+    }
 
     // S15 — stop_token recebido na ÚLTIMA chamada de rede (qualquer método). Um
     // teste pode asserir stop_possible()/stop_requested() para confirmar que o
@@ -193,6 +207,8 @@ public:
         last_base_dir_.clear();
         last_filename_.clear();
         revoke_session_error_.reset();
+        validate_signature_response_.reset();
+        validate_signature_error_.reset();
         last_session_token_.clear();
         last_session_authorization_.clear();
         last_stop_ = std::stop_token{};  // S15: volta ao default (sem source)
@@ -202,6 +218,7 @@ public:
         join_signature_calls_      = 0;
         download_document_calls_   = 0;
         revoke_session_calls_      = 0;
+        validate_signature_calls_  = 0;
         set_session_auth_calls_    = 0;
         set_session_auth_before_first_create_ = -1;
     }
@@ -322,6 +339,25 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::expected<ValidationResult, CessError>
+    validate_signature(ValidationType /*type*/,
+                       std::string_view /*signature_path*/,
+                       bool /*detached*/,
+                       std::optional<std::string_view> /*document_path*/ =
+                           std::nullopt,
+                       std::stop_token stop = {}) override {
+        ++validate_signature_calls_;
+        last_stop_ = std::move(stop);  // S15
+        if (validate_signature_error_) {
+            return std::unexpected(*validate_signature_error_);
+        }
+        if (validate_signature_response_) {
+            return *validate_signature_response_;
+        }
+        return std::unexpected(CessError{
+            0, "FakeCessGateway: validate_signature not configured", {}});
+    }
+
     void set_session_auth(SecureString token,
                           std::string authorization) override {
         ++set_session_auth_calls_;
@@ -353,6 +389,8 @@ private:
     std::string                              last_base_dir_;
     std::string                              last_filename_;
     std::optional<CessError>                 revoke_session_error_;
+    std::optional<ValidationResult>          validate_signature_response_;
+    std::optional<CessError>                 validate_signature_error_;
 
     // set_session_auth (S13): último token/authorization e ordenação vs create.
     SecureString last_session_token_;
@@ -367,6 +405,7 @@ private:
     int join_signature_calls_     {0};
     int download_document_calls_  {0};
     int revoke_session_calls_     {0};
+    int validate_signature_calls_ {0};
     int set_session_auth_calls_   {0};
     // -1 até o 1º create_transaction; depois, nº de set_session_auth antes dele.
     int set_session_auth_before_first_create_ {-1};

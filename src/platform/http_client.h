@@ -97,6 +97,12 @@ public:
         std::span<const std::string> extra_headers = {},
         std::stop_token stop = {}) override;
 
+    [[nodiscard]] std::expected<HttpResponse, HttpError> post_multipart_form(
+        std::string_view url,
+        std::span<const core::MultipartPart> parts,
+        std::span<const std::string> extra_headers = {},
+        std::stop_token stop = {}) override;
+
     void set_ca_info(std::string_view ca_path) override;
 
     // F2b — Substitui a política de retry padrão. Aplica-se apenas a GET;

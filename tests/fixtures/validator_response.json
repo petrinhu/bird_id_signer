@@ -1,0 +1,9 @@
+{
+  "status": true,
+  "detail": {
+    "signature": { "status": true, "code": 1185, "message": "All digital signatures of the document are intact" },
+    "date":      { "status": true, "code": 1187, "message": "Date of certificate is valid" },
+    "crl":       { "status": true, "code": 1191, "message": "CRL is valid" },
+    "trust":     { "status": true, "code": 1189, "chain": "Chain of certificate is trusted" }
+  }
+}

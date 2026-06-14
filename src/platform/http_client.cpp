@@ -9,10 +9,12 @@
 #include <chrono>
 #include <mutex>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 
 #include <curl/curl.h>
 
@@ -479,6 +481,80 @@ std::expected<HttpResponse, HttpError> CurlHttpClient::post_multipart(
                 curl_easy_strerror(fr),
             static_cast<int>(fr),
         });
+    }
+
+    SlistGuard hdrs;
+    hdrs.append("Accept: application/json");
+    for (const std::string& h : extra_headers) {
+        hdrs.append(h);
+    }
+
+    curl_easy_setopt(easy, CURLOPT_URL, url_str.c_str());
+    curl_easy_setopt(easy, CURLOPT_MIMEPOST, mime.mime);
+    apply_common_opts(easy, resp, hdrs.list, stop, impl_->ca_info,
+                      impl_->pinned_pubkey);
+
+    return perform(easy, std::move(resp), stop);
+}
+
+std::expected<HttpResponse, HttpError> CurlHttpClient::post_multipart_form(
+    std::string_view url, std::span<const core::MultipartPart> parts,
+    std::span<const std::string> extra_headers, std::stop_token stop) {
+    if (impl_ == nullptr) {
+        return std::unexpected(
+            HttpError{HttpErrorKind::Other, "cliente HTTP em estado movido", 0});
+    }
+    CURL* easy = impl_->easy;
+    curl_easy_reset(easy);
+
+    const std::string url_str{url};
+    std::string resp;
+
+    // curl_mime COPIA internamente o nome (curl_mime_name), o dado de texto
+    // (curl_mime_data) e o nome do arquivo (curl_mime_filedata) — documentado no
+    // libcurl: "storage may safely be reused after the call". Logo basta um buffer
+    // local por iteração; não há dependência de lifetime após cada chamada. Os
+    // ARQUIVOS seguem em STREAMING no perform (curl_mime_filedata só guarda o path,
+    // não carrega o conteúdo em RAM — igual ao post_multipart, importante p/ docs
+    // grandes).
+    MimeGuard mime;
+    mime.mime = curl_mime_init(easy);
+    if (mime.mime == nullptr) {
+        return std::unexpected(
+            HttpError{HttpErrorKind::Other, "curl_mime_init falhou", 0});
+    }
+
+    for (const core::MultipartPart& p : parts) {
+        curl_mimepart* part = curl_mime_addpart(mime.mime);
+        const std::string name = p.name;
+        curl_mime_name(part, name.c_str());
+
+        if (const auto* txt =
+                std::get_if<core::MultipartPart::Text>(&p.content)) {
+            // CURL_ZERO_TERMINATED: o tamanho é o do C-string (sem embutir '\0').
+            const CURLcode dr =
+                curl_mime_data(part, txt->value.c_str(), CURL_ZERO_TERMINATED);
+            if (dr != CURLE_OK) {
+                return std::unexpected(HttpError{
+                    HttpErrorKind::Other,
+                    std::string("falha ao anexar campo ao multipart: ") +
+                        curl_easy_strerror(dr),
+                    static_cast<int>(dr),
+                });
+            }
+        } else {
+            const auto& file = std::get<core::MultipartPart::File>(p.content);
+            const std::string path_str = file.path.string();
+            const CURLcode fr = curl_mime_filedata(part, path_str.c_str());
+            if (fr != CURLE_OK) {
+                return std::unexpected(HttpError{
+                    HttpErrorKind::Other,
+                    std::string("falha ao anexar arquivo ao multipart: ") +
+                        curl_easy_strerror(fr),
+                    static_cast<int>(fr),
+                });
+            }
+        }
     }
 
     SlistGuard hdrs;
