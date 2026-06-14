@@ -94,11 +94,84 @@ jobs:
           set -euo pipefail
           cmake --build build
 
-      # Hoje so o placeholder_test roda — o valor aqui e garantir que o WIRING do
-      # gtest (FetchContent + ctest discovery) esta de pe, para que os testes reais
-      # das proximas ondas tenham trilho pronto. `--output-on-failure` imprime o log
-      # do teste que quebrar; `-V` da o passo-a-passo no log do CI.
-      - name: Testes (ctest)
+      # Conjunto HERMETICO: exclui o label "network" (-LE network). Sao os testes
+      # que NAO dependem de egress — devem passar sempre, identicos ao run local.
+      # O IT de TLS (label network) roda em job separado abaixo (tls-integration).
+      # `--output-on-failure` imprime o log do teste que quebrar; `-V` da o
+      # passo-a-passo no log do CI.
+      - name: Testes (ctest, hermetico)
         run: |
           set -euo pipefail
-          ctest --test-dir build -V --output-on-failure
+          ctest --test-dir build -V --output-on-failure -LE network
+
+  # ===========================================================================
+  # IT de TLS ponta-a-ponta (Q5d / ACHADO-Q2-HTTP-1) — EXIGE EGRESS DE REDE
+  # ===========================================================================
+  # Trava que o CurlHttpClient real aplica VERIFYPEER=1/VERIFYHOST=2 sem toggle
+  # (ADR-006): contra badssl.com, cert invalido DEVE falhar e cert valido DEVE
+  # conectar. So o alvo `bird_id_tls_it` (label CTest "network") roda aqui, com
+  # BIDS_TLS_IT=1 (sem essa env os casos fazem GTEST_SKIP — defesa dupla).
+  #
+  # EGRESS: este job depende de conexao de saida a expired/self-signed/wrong.host/
+  # badssl.com. O runner global do Codeberg tem egress (o proprio build ja baixa
+  # nlohmann_json/gtest via FetchContent). POREM, se um runner sem rede externa
+  # pegar o job, ele falharia por motivo de INFRA, nao de regressao real — por isso
+  # `continue-on-error: true`: o sinal e informativo e nunca bloqueia merge por
+  # flutuacao de rede/disponibilidade do badssl.com. O gate de seguranca duro
+  # continua sendo o unit hermetico + o pre-commit/security.yml. Se quisermos
+  # tornar este job BLOQUEANTE, trocar para um endpoint TLS sob nosso controle
+  # (servidor de teste proprio) em vez do badssl.com publico.
+  tls-integration:
+    name: "IT TLS (badssl) — exige egress"
+    runs-on: codeberg-small
+    container:
+      image: fedora:41
+    continue-on-error: true        # flutuacao de rede/infra nao bloqueia merge
+    steps:
+      - name: Preparar container (git + CA roots)
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            git-core ca-certificates
+          update-ca-trust
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Instalar dependencias de build
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake \
+            ninja-build \
+            gcc-c++ \
+            pkgconf-pkg-config \
+            gtkmm4.0-devel \
+            libadwaita-devel \
+            libcurl-devel \
+            libsecret-devel \
+            glib2-devel
+
+      - name: Configurar (CMake + Ninja, Release)
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      # So o alvo do IT de rede — nao precisa recompilar a suite hermetica inteira.
+      - name: Compilar alvo do IT de TLS
+        run: |
+          set -euo pipefail
+          cmake --build build --target bird_id_tls_it
+
+      # BIDS_TLS_IT=1 destrava os casos (sem ela, GTEST_SKIP). -L network roda so o
+      # alvo de TLS. Se nao houver egress, o curl falha o handshake e o teste de
+      # "cert valido conecta" quebra — capturado por continue-on-error (acima).
+      - name: IT de TLS (ctest -L network)
+        env:
+          BIDS_TLS_IT: "1"
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -V --output-on-failure -L network

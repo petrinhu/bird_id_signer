@@ -93,3 +93,31 @@ target_compile_definitions(bird_id_signer_tests PRIVATE
 
 include(GoogleTest)
 gtest_discover_tests(bird_id_signer_tests)
+
+# ===========================================================================
+# Q5d (ACHADO-Q2-HTTP-1) — IT de TLS ponta-a-ponta, em ALVO E LABEL SEPARADOS
+# ===========================================================================
+#
+# tls_integration_test.cpp exercita o CurlHttpClient REAL contra servidores TLS
+# do badssl.com: cert invalido DEVE falhar (prova VERIFYPEER=1/VERIFYHOST=2 sem
+# toggle — ADR-006); cert valido DEVE conectar. E teste de REDE.
+#
+# Vive num executavel SEPARADO (bird_id_tls_it) para receber o label CTest
+# "network" SEM contaminar os 466 testes hermeticos (gtest_discover_tests aplica
+# PROPERTIES a todos os testes do alvo). Assim:
+#   - conjunto hermetico local:  ctest -LE network   (exclui rede; 466/466 offline)
+#   - IT de rede (CI):           ctest -L  network   (so este alvo) + BIDS_TLS_IT=1
+# Defesa dupla: alem do label, cada caso faz GTEST_SKIP() sem BIDS_TLS_IT — entao
+# rodar este alvo sem filtro offline PULA (nao quebra).
+add_executable(bird_id_tls_it
+    tls_integration_test.cpp
+)
+target_link_libraries(bird_id_tls_it PRIVATE
+    GTest::gtest_main
+    bird_id_signer_shared
+    bird_id_signer_platform
+    bird_id_signer_core
+)
+# PROPERTIES LABELS aplica o rotulo "network" a TODOS os testes descobertos neste
+# alvo (que sao so os de TLS) — e o que permite o filtro -L/-LE acima.
+gtest_discover_tests(bird_id_tls_it PROPERTIES LABELS "network")
