@@ -44,9 +44,28 @@ public:
 
     using FilePicked = std::function<void(std::filesystem::path)>;
     using TypeChanged = std::function<void(std::string)>;
+    using SignRequested = std::function<void()>;
 
     void set_on_file_picked(FilePicked cb);
     void set_on_type_changed(TypeChanged cb);
+
+    // Disparo do fluxo (G7): chamado quando o usuario clica "Assinar documento".
+    // A MainWindow liga isto ao SignFlowRunner (monta o SignFlowRequest a partir
+    // dos getters abaixo e dispara o orquestrador I1).
+    void set_on_sign(SignRequested cb);
+
+    // G4 — caminho do documento escolhido (vazio se nenhum). Alimenta o
+    // SignFlowRequest.document.path (via I1).
+    [[nodiscard]] std::filesystem::path selected_file_path() const;
+
+    // G4/ADR-013 — DocumentType derivado da escolha de tipo + extensao. O combo
+    // tem PDF/CMS-attached/CMS-detached; PDF mapeia direto, e os demais mantem a
+    // escolha manual do usuario (CMS-detached e a opcao "Avancado" do combo).
+    [[nodiscard]] bids::core::DocumentType selected_document_type() const;
+
+    // Habilita/desabilita interativamente os controles enquanto um fluxo roda
+    // (a MainWindow desabilita ao iniciar a assinatura e reabilita ao terminar).
+    void set_controls_sensitive(bool sensitive);
 
     // G5 — alias do certificado atualmente selecionado no dropdown (vazio se
     // nenhum). Alimenta o certificate_alias do fluxo (C1/C4, via I1).
@@ -74,6 +93,11 @@ private:
     GtkWidget* m_root{nullptr};            // GtkBox vertical (viewer + form)
     GtkWidget* m_file_label{nullptr};
     GtkWidget* m_type_combo{nullptr};
+    GtkWidget* m_sign_btn{nullptr};        // "Assinar documento" (G7)
+
+    // G4 — documento escolhido. Guardado para montar o SignFlowRequest sem
+    // depender de reconsultar o widget (o subtitle so guarda o filename).
+    std::filesystem::path m_selected_path;
 
     // ── Viewer PDF (G12) ──────────────────────────────────────────────────
     GtkWidget* m_viewer_stack{nullptr};   // GtkStack: "pdf" <-> "placeholder"
@@ -110,8 +134,12 @@ private:
     GtkWidget* m_cert_combo{nullptr};               // AdwComboRow
     std::vector<bids::core::CertificateOption> m_cert_options;
 
-    FilePicked  m_on_file_picked;
-    TypeChanged m_on_type_changed;
+    FilePicked    m_on_file_picked;
+    TypeChanged   m_on_type_changed;
+    SignRequested m_on_sign;
+
+    // Reavalia a sensibilidade do botao "Assinar" (precisa de arquivo + cert).
+    void update_sign_button_state();
 
     // build helpers
     void build_viewer(GtkWidget* container);
@@ -139,6 +167,9 @@ private:
 
     // G5
     static void on_cert_combo_notify_selected(GObject* obj, GParamSpec* pspec, gpointer self);
+
+    // G7 — botao "Assinar documento".
+    static void on_sign_clicked(GtkButton* btn, gpointer self);
 
     // G12 viewer
     static void on_zoom_in_clicked(GtkButton* btn, gpointer self);

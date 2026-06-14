@@ -10,11 +10,17 @@
 #include <adwaita.h>
 #include <gtkmm/application.h>
 
+#include <exception>
 #include <memory>
 
+#include "app/sign_orchestrator.h"
+#include "core/interfaces/i_clock.h"
 #include "platform/bird_id_gateway.h"
+#include "platform/cess_gateway.h"
 #include "platform/http_client.h"
 #include "platform/keyring_store.h"
+#include "platform/logger.h"
+#include "platform/system_clock.h"
 #include "shared/secure_string.h"
 #include "ui/MainWindow.h"
 
@@ -50,9 +56,37 @@ int main(int argc, char* argv[]) {
         static std::shared_ptr<bids::platform::CurlHttpClient> http_client;
         http_client = std::make_shared<bids::platform::CurlHttpClient>();
 
+        // ILogger único caminho (ADR-006). FileLogger no caminho XDG; se a
+        // abertura do arquivo falhar (lança), degrada para o ConsoleLogger.
+        // Statics: vivem enquanto o orquestrador os referencia.
+        static std::unique_ptr<bids::platform::ILogger> logger;
+        try {
+            logger = std::make_unique<bids::platform::FileLogger>();
+        } catch (const std::exception&) {
+            logger = std::make_unique<bids::platform::ConsoleLogger>();
+        }
+
         static std::unique_ptr<bids::platform::BirdIdGateway> gateway;
         gateway = std::make_unique<bids::platform::BirdIdGateway>(
-            http_client, store.get(), nullptr /* ILogger: G11 */);
+            http_client, store.get(), logger.get());
+
+        // CessGateway (A3/C1–C6): servidor local on-prem (http://cess.local por
+        // default — CLAUDE.md). Compartilha o mesmo transporte HTTP.
+        static std::unique_ptr<bids::platform::CessGateway> cess;
+        cess = std::make_unique<bids::platform::CessGateway>(http_client,
+                                                             logger.get());
+
+        // SystemClock (Foundation): relógio de parede real para o watchdog e a
+        // expiração de sessão da SAGA (IClock injetável — testes usam FakeClock).
+        static std::unique_ptr<bids::core::IClock> clock;
+        clock = std::make_unique<bids::platform::SystemClock>();
+
+        // SignOrchestrator (Mid/I1): a SAGA de assinatura. Injetado na janela
+        // pela PORTA ISignOrchestrator (ADR-001). Static: vive enquanto a janela
+        // (via SignFlowRunner) o referencia.
+        static std::unique_ptr<bids::app::SignOrchestrator> orchestrator;
+        orchestrator = std::make_unique<bids::app::SignOrchestrator>(
+            *gateway, *cess, *store, *clock, *logger);
 
         // ui::MainWindow detém o GtkWidget* da janela e um Glib::Dispatcher; não
         // pode ser destruído enquanto a janela estiver aberta. Um static local
@@ -61,7 +95,8 @@ int main(int argc, char* argv[]) {
         // segura (substitui a instância anterior em vez de vazar uma nova).
         static std::unique_ptr<ui::MainWindow> window;
         window = std::make_unique<ui::MainWindow>(c_app, store.get(),
-                                                  gateway.get());
+                                                  gateway.get(),
+                                                  orchestrator.get());
         window->present();
     });
 

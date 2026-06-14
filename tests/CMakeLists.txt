@@ -28,6 +28,11 @@
 #   login_logic_test.cpp        — G2: lógica pura da LoginView (Front) extraída
 #                                 p/ ui/login_logic.h — resolve_credential +
 #                                 is_pending_status, via FakeSecretStore (F4b).
+#   sign_flow_ui_logic_test.cpp — G7: lógica pura do disparo do fluxo pela UI
+#                                 (ui/sign_flow_ui_logic.h) — tipo por extensão
+#                                 (ADR-013), montagem do SignFlowRequest move-only
+#                                 (ReusableSession/ADR-006/008), resumo do
+#                                 resultado e apresentação do erro (sanitizado).
 #
 # Linka as libs por camada que estão sob teste:
 #   bird_id_signer_shared    → SecureString.
@@ -55,6 +60,7 @@ add_executable(bird_id_signer_tests
     sign_orchestrator_test.cpp
     sign_flow_runner_test.cpp
     login_logic_test.cpp
+    sign_flow_ui_logic_test.cpp
 )
 
 target_link_libraries(bird_id_signer_tests PRIVATE

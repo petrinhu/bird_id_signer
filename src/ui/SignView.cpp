@@ -318,6 +318,22 @@ void SignView::build_form(GtkWidget* container) {
     // ── Grupo: assinatura visivel (G9) ────────────────────────────────────
     build_visible_signature_group(page);
 
+    // ── Acao primaria: Assinar documento (G7) ─────────────────────────────
+    GtkWidget* action_group = adw_preferences_group_new();
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                             ADW_PREFERENCES_GROUP(action_group));
+    m_sign_btn = gtk_button_new_with_label("Assinar documento");
+    gtk_widget_add_css_class(m_sign_btn, "suggested-action");
+    gtk_widget_add_css_class(m_sign_btn, "pill");
+    gtk_widget_set_halign(m_sign_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(m_sign_btn, 6);
+    gtk_widget_set_tooltip_text(m_sign_btn,
+                                "Iniciar a assinatura do documento escolhido");
+    // Desabilitado ate haver arquivo + certificado (update_sign_button_state).
+    gtk_widget_set_sensitive(m_sign_btn, FALSE);
+    g_signal_connect(m_sign_btn, "clicked", G_CALLBACK(on_sign_clicked), this);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(action_group), m_sign_btn);
+
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), page);
     gtk_box_append(GTK_BOX(container), scrolled);
 }
@@ -391,6 +407,9 @@ void SignView::update_certificate_subtitle() {
     }
     const std::string sub = bids::core::formatar_subtitulo(*sel);
     adw_action_row_set_subtitle(ADW_ACTION_ROW(m_cert_combo), sub.c_str());
+
+    // Ter um certificado selecionado pode habilitar o botao Assinar (G7).
+    update_sign_button_state();
 }
 
 std::string SignView::current_certificate_alias() const {
@@ -398,6 +417,67 @@ std::string SignView::current_certificate_alias() const {
     const auto* sel =
         bids::core::selecionar(m_cert_options, static_cast<int>(idx));
     return sel ? sel->alias : std::string{};
+}
+
+// ── Disparo do fluxo (G7) ─────────────────────────────────────────────────────
+
+void SignView::set_on_sign(SignRequested cb) {
+    m_on_sign = std::move(cb);
+}
+
+std::filesystem::path SignView::selected_file_path() const {
+    return m_selected_path;
+}
+
+bids::core::DocumentType SignView::selected_document_type() const {
+    // O combo expoe PDF (0), CMS-attached (1), CMS-detached (2). Para PDF, o tipo
+    // automatico por extensao (ADR-013) confirma a escolha; para os demais, a
+    // selecao manual prevalece (CMS-detached e a opcao "Avancado" do combo).
+    const guint idx = adw_combo_row_get_selected(ADW_COMBO_ROW(m_type_combo));
+    switch (idx) {
+        case 1:
+            return bids::core::DocumentType::CmsAttached;
+        case 2:
+            return bids::core::DocumentType::CmsDetached;
+        case 0:
+        default:
+            return bids::core::DocumentType::PdfSignature;
+    }
+}
+
+void SignView::update_sign_button_state() {
+    if (!m_sign_btn) {
+        return;
+    }
+    // Habilita so quando ha arquivo escolhido E um certificado selecionado — o
+    // minimo que a montagem do SignFlowRequest exige (validate_request_input).
+    const bool tem_arquivo = !m_selected_path.empty();
+    const bool tem_cert = !current_certificate_alias().empty();
+    gtk_widget_set_sensitive(m_sign_btn, tem_arquivo && tem_cert ? TRUE : FALSE);
+}
+
+void SignView::set_controls_sensitive(bool sensitive) {
+    // Desabilita os pontos de entrada enquanto o fluxo roda (a ProgressView toma
+    // a tela; ao terminar, a MainWindow reabilita). O botao Assinar segue a regra
+    // de update_sign_button_state quando reabilitado.
+    if (m_type_combo) gtk_widget_set_sensitive(m_type_combo, sensitive ? TRUE : FALSE);
+    if (m_cert_combo) {
+        gtk_widget_set_sensitive(m_cert_combo,
+                                 sensitive && !m_cert_options.empty() ? TRUE : FALSE);
+    }
+    if (sensitive) {
+        update_sign_button_state();
+    } else if (m_sign_btn) {
+        gtk_widget_set_sensitive(m_sign_btn, FALSE);
+    }
+}
+
+// static
+void SignView::on_sign_clicked(GtkButton* /*btn*/, gpointer self_ptr) {
+    auto* self = static_cast<SignView*>(self_ptr);
+    if (self->m_on_sign) {
+        self->m_on_sign();
+    }
 }
 
 // ── Assinatura visivel (G9) ────────────────────────────────────────────────
@@ -572,6 +652,10 @@ void SignView::on_file_dialog_response(GObject* src, GAsyncResult* res,
 
     adw_action_row_set_subtitle(ADW_ACTION_ROW(self->m_file_label),
                                 chosen_path.filename().c_str());
+
+    // G4: guarda o caminho para montar o SignFlowRequest (G7) e habilita o botao.
+    self->m_selected_path = chosen_path;
+    self->update_sign_button_state();
 
     // G12: abre no viewer (PDF) ou exibe placeholder (nao-PDF).
     self->open_document(chosen_path);

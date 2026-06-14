@@ -24,6 +24,7 @@ add_executable(bird_id_signer
     ui/SettingsDialog.cpp
     ui/SignView.cpp
     ui/ProgressView.cpp
+    ui/ResultView.cpp
     ui/QrOverlay.cpp
 )
 

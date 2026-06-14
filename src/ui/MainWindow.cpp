@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui/MainWindow.h"
 
+#include <gio/gio.h>
+
 #include <ctime>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "platform/json_utils.h"
 #include "ui/SettingsDialog.h"
+#include "ui/sign_flow_ui_logic.h"
 
 namespace ui {
 
@@ -14,9 +18,10 @@ namespace {
 
 // Nomes das páginas do AdwViewStack. View ↔ nome em um único lugar para manter
 // navigate_to() e a montagem do stack em sincronia.
-constexpr const char* kViewLoginName  = "view-login";
-constexpr const char* kViewSignName   = "view-sign";
-constexpr const char* kViewResultName = "view-result";
+constexpr const char* kViewLoginName    = "view-login";
+constexpr const char* kViewSignName     = "view-sign";
+constexpr const char* kViewProgressName = "view-progress";
+constexpr const char* kViewResultName   = "view-result";
 
 // Abre o AdwAboutDialog com as informações do aplicativo.
 // Requer libadwaita >= 1.4 (adw_show_about_dialog, disponível desde 1.4;
@@ -42,6 +47,8 @@ const char* view_name(View view) {
             return kViewLoginName;
         case View::Sign:
             return kViewSignName;
+        case View::Progress:
+            return kViewProgressName;
         case View::Result:
             return kViewResultName;
     }
@@ -51,11 +58,23 @@ const char* view_name(View view) {
 }  // namespace
 
 MainWindow::MainWindow(GtkApplication* app, bids::core::ISecretStore* store,
-                       bids::core::IBirdIdGateway* gateway)
-    : m_store{store}, m_gateway{gateway} {
+                       bids::core::IBirdIdGateway* gateway,
+                       bids::app::ISignOrchestrator* orchestrator)
+    : m_store{store}, m_gateway{gateway}, m_orchestrator{orchestrator} {
     m_window = adw_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(m_window), "Assinador Digital Bird-ID");
     gtk_window_set_default_size(GTK_WINDOW(m_window), 720, 540);
+
+    // Canal worker → main thread (ADR-004): o slot roda no main thread sempre que
+    // o worker (SignFlowRunner) sinaliza o dispatcher. Conectado uma vez aqui.
+    m_dispatcher.connect(sigc::mem_fun(*this, &MainWindow::on_flow_dispatch));
+
+    // SignFlowRunner (F10) só existe quando há orquestrador injetado. RAII: o
+    // destrutor faz cancel+join, garantindo que nenhum callback rode após a
+    // janela sumir (segurança de lifetime do dispatcher).
+    if (m_orchestrator) {
+        m_runner = std::make_unique<bids::app::SignFlowRunner>(*m_orchestrator);
+    }
 
     // AdwToolbarView: header(s) no topo + conteúdo abaixo, com o tratamento
     // adaptativo de barras da libadwaita.
@@ -150,10 +169,61 @@ void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
     // gateway A5 (certificate-discovery) alimenta o dropdown de certificado (G5);
     // sem ele, o dropdown fica desabilitado mas o resto da tela funciona.
     m_sign_view = std::make_unique<ui::SignView>(m_gateway);
+    // G7 — o botão "Assinar documento" dispara o fluxo (monta o request + roda o I1).
+    m_sign_view->set_on_sign([this]() { start_sign_flow(); });
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
                              m_sign_view->widget(), kViewSignName);
+
+    // G6 — tela de progresso. O botão Cancelar aciona o stop cooperativo do runner.
+    m_progress_view = std::make_unique<ui::ProgressView>();
+    m_progress_view->set_on_cancel([this]() {
+        if (m_runner) {
+            m_runner->cancel();
+        }
+        if (m_progress_view) {
+            m_progress_view->set_cancel_sensitive(false);
+            m_progress_view->set_status_text("Cancelando\xE2\x80\xA6");
+        }
+    });
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
-                             make_result_placeholder(), kViewResultName);
+                             m_progress_view->widget(), kViewProgressName);
+
+    // G7 — tela de resultado (sucesso/erro) com ações de recuperação.
+    m_result_view = std::make_unique<ui::ResultView>();
+    m_result_view->set_on_sign_another([this]() { navigate_to(View::Sign); });
+    m_result_view->set_on_back([this]() { navigate_to(View::Sign); });
+    m_result_view->set_on_retry([this]() { start_sign_flow(); });
+    m_result_view->set_on_open_folder([this]() {
+        if (!m_flow_result || !m_flow_result->has_value()) {
+            return;
+        }
+        // Abre o gerenciador de arquivos na pasta de destino (a do arquivo salvo).
+        // GtkFileLauncher::launch sobre o GFile do diretório abre a pasta no
+        // navegador de arquivos do usuário (Files etc.), sem montar URI manual.
+        const auto dir = (*m_flow_result)->saved_path.parent_path();
+        GtkFileLauncher* launcher = gtk_file_launcher_new(nullptr);
+        GFile* gdir = g_file_new_for_path(dir.c_str());
+        gtk_file_launcher_set_file(launcher, gdir);
+        gtk_file_launcher_launch(launcher, GTK_WINDOW(m_window), nullptr, nullptr,
+                                 nullptr);
+        g_object_unref(gdir);
+        g_object_unref(launcher);
+    });
+    m_result_view->set_on_open_file([this]() {
+        if (!m_flow_result || !m_flow_result->has_value()) {
+            return;
+        }
+        const auto& path = (*m_flow_result)->saved_path;
+        GtkFileLauncher* launcher = gtk_file_launcher_new(nullptr);
+        GFile* file = g_file_new_for_path(path.c_str());
+        gtk_file_launcher_set_file(launcher, file);
+        gtk_file_launcher_launch(launcher, GTK_WINDOW(m_window), nullptr, nullptr,
+                                 nullptr);
+        g_object_unref(file);
+        g_object_unref(launcher);
+    });
+    adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
+                             m_result_view->widget(), kViewResultName);
 
     adw_view_stack_set_visible_child_name(ADW_VIEW_STACK(m_view_stack),
                                           view_name(m_current_view));
@@ -255,12 +325,146 @@ GtkWidget* MainWindow::make_login_placeholder() {
     return page;
 }
 
-GtkWidget* MainWindow::make_result_placeholder() {
-    GtkWidget* page = adw_status_page_new();
-    adw_status_page_set_title(ADW_STATUS_PAGE(page), "Assinatura Concluída");
-    adw_status_page_set_icon_name(ADW_STATUS_PAGE(page),
-                                  "emblem-default-symbolic");
-    return page;
+// ── G7 — disparo e acompanhamento do fluxo de assinatura ───────────────────────
+
+void MainWindow::reset_flow_buffers() {
+    std::lock_guard<std::mutex> lk(m_flow_mutex);
+    m_progress_queue.clear();
+    m_flow_result.reset();
+    m_pending_error.reset();
+}
+
+void MainWindow::start_sign_flow() {
+    if (!m_runner || !m_orchestrator) {
+        // Sem orquestrador injetado (wiring incompleto): não há o que disparar.
+        return;
+    }
+    if (m_runner->running()) {
+        return;  // um documento por vez no 1.0 (o runner já recusaria; evita ruído)
+    }
+
+    // Coleta o estado da UI (G4/G5/G9) num input puro e o valida (lógica testada).
+    bids::ui::SignFlowUiInput in;
+    in.file_path = m_sign_view->selected_file_path();
+    in.certificate_alias = m_sign_view->current_certificate_alias();
+    in.settings = m_sign_view->current_signature_settings();
+
+    // Sessão reutilizável do keyring (ADR-008). Lemos da MESMA chave que o
+    // check_session_on_startup usa ("access_token" JSON {token, expires_at}).
+    //
+    // ACHADO (gap de contrato): essa persistência (LoginView) NÃO guarda o header
+    // "authorization" (VCSchema) nem o provider; o orquestrador (persist_session)
+    // grava em chaves separadas (session_access_token) também sem o authorization.
+    // Logo o ReusableSession vai com authorization VAZIO — o CESS pode recusar em
+    // produção. A montagem está pronta para recebê-lo quando a persistência
+    // evoluir (ver retorno da fatia).
+    if (m_store) {
+        if (auto raw = m_store->read("access_token"); raw) {
+            if (auto json = bids::json::parse_safe(*raw); json) {
+                if (auto token = bids::json::get_string(*json, "token"); token) {
+                    in.access_token = bids::shared::SecureString(*token);
+                }
+            }
+        }
+    }
+    if (in.access_token.empty()) {
+        // Sem sessão válida: volta ao login (não há como assinar).
+        navigate_to(View::Login);
+        return;
+    }
+
+    // Destino do save: a pasta do próprio documento de origem (decisão simples e
+    // previsível no 1.0; um seletor de pasta dedicado é evolução de UX). O Back
+    // valida a base (CWE-22) no download.
+    in.destination_dir = in.file_path.parent_path();
+
+    const auto v = bids::ui::validate_request_input(in);
+    if (!v.ok) {
+        // Estado inconsistente (botão deveria estar desabilitado): sinaliza na
+        // própria tela de assinatura sem trocar de view.
+        return;
+    }
+
+    // Prepara a tela de progresso e navega.
+    reset_flow_buffers();
+    m_sign_view->set_controls_sensitive(false);
+    m_progress_view->set_progress(0.0);
+    m_progress_view->set_status_text("Iniciando\xE2\x80\xA6");
+    m_progress_view->set_cancel_sensitive(true);
+    navigate_to(View::Progress);
+
+    bids::app::SignFlowRequest request =
+        bids::ui::build_sign_flow_request(std::move(in));
+
+    // Dispara o runner. progress/done rodam NA WORKER THREAD: empacotamos no
+    // buffer sob mutex e sinalizamos o dispatcher; o slot (main thread) atualiza
+    // os widgets. `this` é capturado: o runner é membro e o destrutor faz
+    // cancel+join antes de `this` sumir (sem callback órfão — F10/§7).
+    m_runner->start(
+        std::move(request),
+        // ProgressCallback (worker thread):
+        [this](const bids::app::ProgressEvent& ev) {
+            {
+                std::lock_guard<std::mutex> lk(m_flow_mutex);
+                m_progress_queue.push_back(ev);
+            }
+            m_dispatcher.emit();
+        },
+        // DoneCallback (worker thread):
+        [this](std::expected<bids::app::SignFlowResult, bids::core::StepError> r) {
+            {
+                std::lock_guard<std::mutex> lk(m_flow_mutex);
+                m_flow_result = std::move(r);
+            }
+            m_dispatcher.emit();
+        });
+}
+
+void MainWindow::on_flow_dispatch() {
+    // Roda no MAIN THREAD (ADR-004). Drena a fila de progresso e, se o fluxo
+    // terminou, transiciona para a tela de resultado. Toda manipulação de widget
+    // acontece aqui — nunca na worker thread.
+    std::deque<bids::app::ProgressEvent> events;
+    std::optional<std::expected<bids::app::SignFlowResult, bids::core::StepError>>
+        result;
+    {
+        std::lock_guard<std::mutex> lk(m_flow_mutex);
+        events.swap(m_progress_queue);
+        if (m_flow_result) {
+            result = m_flow_result;  // copia p/ ação fora do lock (open_folder lê depois)
+        }
+    }
+
+    for (const auto& ev : events) {
+        if (m_progress_view) {
+            m_progress_view->set_progress(ev.fraction);
+            if (!ev.message.empty()) {
+                m_progress_view->set_status_text(ev.message);
+                m_progress_view->append_log(ev.message);
+            }
+        }
+    }
+
+    if (!result) {
+        return;  // ainda em andamento
+    }
+
+    // Fluxo concluído. Reabilita os controles da tela de assinatura (para um
+    // próximo documento) e mostra o resultado.
+    if (m_sign_view) {
+        m_sign_view->set_controls_sensitive(true);
+    }
+    if (result->has_value()) {
+        if (m_result_view) {
+            m_result_view->show_success(result->value());
+        }
+        navigate_to(View::Result);
+    } else {
+        if (m_result_view) {
+            m_result_view->show_error(result->error());
+        }
+        navigate_to(View::Result);
+    }
 }
 
 }  // namespace ui
