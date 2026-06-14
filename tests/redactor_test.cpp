@@ -292,45 +292,122 @@ TEST(Redactor, NuncaDevolveOTextoOriginalComoMarcadorDeErro) {
 }
 
 // ===========================================================================
-// ACHADOS de segurança travados como caracterização (golden) do comportamento
-// ATUAL. NÃO são o comportamento ideal — são os LIMITES de cobertura conhecidos.
+// S10 — Gaps de texto livre FECHADOS (eram ACHADO-R1/R2, caracterizados no Q1).
 //
-// Estão aqui (em vez de só no relatório) para:
-//   (a) documentar executavelmente o gap, e
-//   (b) se um dia o Redactor for endurecido para cobrir texto livre, estes
-//       testes QUEBRAM e forçam a revisão consciente (vira teste de regressão
-//       às avessas — o "alarme" de que o gap fechou).
-// Severidade no relatório. Ver ACHADO-R1 e ACHADO-R2.
+// No Q1 estes dois cenarios eram travados como caracterizacao do comportamento
+// ATUAL (nao-ideal): documentavam executavelmente o gap e serviam de "alarme"
+// caso o Redactor passasse a cobri-los. O S10 FECHOU os dois gaps; os testes
+// abaixo foram INVERTIDOS para asseverar o comportamento NOVO (correto): o
+// segredo em texto livre agora e redatado. Mantemos os nomes ACHADO_R1/R2 para
+// rastreabilidade com o relatorio do Q1.
 // ===========================================================================
 
-TEST(Redactor, ACHADO_R1_OtpEmTextoLivreNaoEhRedatado) {
-    // GAP: só a forma JSON "otp":"..." é coberta. OTP em prosa vaza.
-    // Mitigado por: OTP é efêmero, nunca persistido (ADR-006), e na prática só
-    // trafega em JSON. Caracterização do comportamento atual:
+TEST(Redactor, ACHADO_R1_OtpEmTextoLivreAgoraEhRedatado_GapFechadoPeloS10) {
+    // GAP FECHADO (S10): antes so a forma JSON "otp":"..." era coberta e o OTP em
+    // prosa vazava. Agora o valor que segue a chave otp/password/senha em texto
+    // livre tambem e redatado (fail-secure: na duvida, redatar — ADR-006).
     const std::string in = "o codigo otp e 839201 neste momento";
 
     const std::string out = Redactor::sanitize(in);
 
-    // Comportamento ATUAL (não-ideal): o OTP em texto livre permanece.
-    EXPECT_THAT(out, HasSubstr("839201"))
-        << "Se este teste FALHAR, o Redactor passou a cobrir OTP em texto "
-           "livre — reavalie ACHADO-R1 e remova/ajuste esta caracterizacao.";
+    EXPECT_THAT(out, Not(HasSubstr("839201")));  // valor do OTP redatado
+    EXPECT_THAT(out, HasSubstr(kRedacted));
 }
 
-TEST(Redactor, ACHADO_R2_VCSchemaComEspacoSemDoisPontosNaoEhRedatado) {
-    // GAP: o regex de VCSchema* exige ':' . "VCSchema <b64>" solto (separador
-    // espaco, fora de Authorization:) não casa. Mitigado por: o formato real
-    // (CLAUDE.md) usa "VCSchemaData:" (dois-pontos) ou "Authorization: VCSchema",
-    // ambos JÁ cobertos. Caracterização do comportamento atual:
+TEST(Redactor, ACHADO_R2_VCSchemaComEspacoSemDoisPontosAgoraEhRedatado_GapFechadoPeloS10) {
+    // GAP FECHADO (S10): "VCSchema <b64>" solto (separador espaco, fora de
+    // Authorization:) nao casava o regex (que exigia ':'). Agora o valor base64
+    // que segue "VCSchema " em texto livre tambem e redatado.
     const std::string segredo = "U09MVVRJSE9NLXw0MTQ0MmE4YzJiYjA2";
-    const std::string in = "VCSchema " + segredo;  // separador = espaço, sem ':'
+    const std::string in = "VCSchema " + segredo;  // separador = espaco, sem ':'
 
     const std::string out = Redactor::sanitize(in);
 
-    // Comportamento ATUAL (não-ideal): valor permanece.
-    EXPECT_THAT(out, HasSubstr(segredo))
-        << "Se este teste FALHAR, o Redactor passou a cobrir VCSchema com "
-           "espaco — reavalie ACHADO-R2 e remova/ajuste esta caracterizacao.";
+    EXPECT_THAT(out, Not(HasSubstr(segredo)));  // valor VCSchema redatado
+    EXPECT_THAT(out, HasSubstr(kRedacted));
+}
+
+// ===========================================================================
+// S10 — variacoes de separador/posicao do segredo em texto livre
+// ===========================================================================
+
+TEST(Redactor, S10_PasswordEmTextoLivreComIgualEhRedatado) {
+    const std::string segredo = "minhaSenhaForte42";
+    const std::string in = "config password=" + segredo + " carregada";
+
+    const std::string out = Redactor::sanitize(in);
+
+    EXPECT_THAT(out, Not(HasSubstr(segredo)));
+    EXPECT_THAT(out, HasSubstr(kRedacted));
+}
+
+TEST(Redactor, S10_SenhaEmPortuguesEmTextoLivreEhRedatada) {
+    const std::string segredo = "trocar123";
+    const std::string in = "a senha: " + segredo;
+
+    const std::string out = Redactor::sanitize(in);
+
+    EXPECT_THAT(out, Not(HasSubstr(segredo)));
+    EXPECT_THAT(out, HasSubstr(kRedacted));
+}
+
+TEST(Redactor, S10_OtpComDoisPontosEmTextoLivreEhRedatado) {
+    const std::string in = "otp: 482915 (valido por 30s)";
+
+    const std::string out = Redactor::sanitize(in);
+
+    EXPECT_THAT(out, Not(HasSubstr("482915")));
+    EXPECT_THAT(out, HasSubstr(kRedacted));
+}
+
+TEST(Redactor, S10_VCSchemaComMaiusculaVariadaEmTextoLivreEhRedatado) {
+    // Case-insensitive, como os demais padroes de header.
+    const std::string segredo = "QUJDREVGR0hijklMNOPqrst0123456789";
+    const std::string in = "recebi vcschema " + segredo + " do servidor";
+
+    const std::string out = Redactor::sanitize(in);
+
+    EXPECT_THAT(out, Not(HasSubstr(segredo)));
+    EXPECT_THAT(out, HasSubstr(kRedacted));
+}
+
+// ===========================================================================
+// S10 — anti-OVER-REDACTION: as novas regras NAO podem comer texto benigno.
+// O ponto critico de fechar gaps de texto livre e nao virar "redacao demais".
+// ===========================================================================
+
+TEST(Redactor, S10_PalavraPasswordSozinhaSemValorNaoApagaContextoBenigno) {
+    // Mensagem operacional onde "password" aparece mas NAO ha credencial em
+    // seguida: o texto deve sair util (nao um [REDACTED] que engole a frase).
+    const std::string in = "password reset solicitado pelo usuario";
+
+    const std::string out = Redactor::sanitize(in);
+
+    // "reset" e "solicitado" sao texto benigno; nao podem ser redatados.
+    EXPECT_THAT(out, HasSubstr("reset"));
+    EXPECT_THAT(out, HasSubstr("solicitado"));
+}
+
+TEST(Redactor, S10_OtpComoPalavraNoMeioDeFraseSemNumeroNaoRedataVizinhos) {
+    // "otp" mencionado sem um valor logo em seguida (a proxima palavra e texto,
+    // nao credencial) nao pode apagar a palavra seguinte legitima.
+    const std::string in = "informe o otp recebido por SMS agora";
+
+    const std::string out = Redactor::sanitize(in);
+
+    // "recebido" e a palavra apos "otp": e texto comum, nao deve sumir.
+    EXPECT_THAT(out, HasSubstr("recebido"));
+    EXPECT_THAT(out, HasSubstr("SMS"));
+}
+
+TEST(Redactor, S10_TextoBenignoSemSegredoContinuaIntacto) {
+    // Reforco do caso negativo apos as novas regras: mensagem operacional sem
+    // qualquer credencial sai IDENTICA (nao pode haver regressao de over-redaction).
+    const std::string in = "Documento contrato.pdf preparado e assinado em 1.8s.";
+
+    const std::string out = Redactor::sanitize(in);
+
+    EXPECT_EQ(out, in);
 }
 
 }  // namespace

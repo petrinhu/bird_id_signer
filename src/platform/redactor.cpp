@@ -3,12 +3,18 @@
 // F5 — Redactor (Foundation / ADR-006). Ver redactor.h.
 //
 // Estratégia: uma bateria de std::regex aplicada em sequência. Cada regex tem um
-// motivo nomeado. A ordem importa pouco porque cada padrão é independente, mas
-// padrões mais específicos (JSON com chave nomeada) vêm antes dos genéricos
-// (token hex solto) para que a substituição preserve a estrutura do JSON e o
-// genérico só pegue o que sobrou. Os regex são construídos uma vez (static) e
-// reutilizados — compilar regex é caro; fazer isso por chamada mataria o hot
-// path de logging.
+// motivo nomeado. A ORDEM importa: padrões mais específicos (JSON com chave
+// nomeada, headers com dois-pontos) vêm ANTES dos de texto livre e dos genéricos
+// (token hex solto), para que a substituição preserve a estrutura do JSON e cada
+// padrão posterior só varra o que sobrou. Os regex são construídos uma vez
+// (static) e reutilizados — compilar regex é caro; fazer isso por chamada mataria
+// o hot path de logging.
+//
+// Cobre tanto o formato ESTRUTURADO real (JSON "chave":"valor", headers
+// Authorization/VCSchema*) quanto o segredo em TEXTO LIVRE (S10 — gaps R1/R2 do
+// Q1): otp/password/senha em prosa e VCSchema com separador espaço. As regras de
+// texto livre são calibradas contra over-redaction (exigem separador explícito ou
+// forma de credencial), para não comer mensagens operacionais benignas.
 
 #include "redactor.h"
 
@@ -76,6 +82,46 @@ const std::vector<Rule>& rules() {
             r.push_back({std::regex(pat, icase),
                          std::string("$1") + kRedacted + "$2"});
         }
+
+        // --- S10: segredos em TEXTO LIVRE (fora de JSON/header com dois-pontos) ---
+        // Os padrões acima cobrem o formato estruturado (real). Estas duas regras
+        // fecham os gaps ACHADO-R1/R2 do Q1: a mesma credencial logada em prosa.
+        // Vêm DEPOIS das estruturadas para que JSON/headers sejam tratados primeiro
+        // (quando estas rodam, o valor entre aspas já virou [REDACTED] e não há
+        // dígito/base64 sobrando para re-casar). Calibradas contra over-redaction:
+        // exigem separador explícito OU forma de credencial (dígitos do OTP /
+        // base64 longo), nunca a palavra-chave solta seguida de texto comum.
+
+        // R1-a: chave de credencial + separador EXPLÍCITO (':' ou '=') + valor.
+        // "password=Forte42", "senha: trocar123", "otp: 482915". Preserva a chave
+        // ($1) e o separador ($2); apaga só o valor. O valor é [^"\s]\S* — começa
+        // por caractere não-aspa, então NÃO casa o JSON "chave":"..." (lá, após a
+        // chave vem uma aspa, não o separador). Limitado à mesma "palavra" (até
+        // espaço) para não engolir o resto da linha.
+        r.push_back({std::regex(
+            std::string(R"(\b(otp|password|senha)\b(\s*[:=]\s*))") +
+                R"([^"\s]\S*)",
+            icase),
+            std::string("$1$2") + kRedacted});
+
+        // R1-b: OTP NUMÉRICO em prosa sem separador. "otp e 839201", "otp 482915".
+        // Entre "otp" e o número admitimos até 8 caracteres NÃO-dígitos (cobre
+        // " e ", " code ", " is "); o valor é uma sequência de 4+ dígitos. Restrito
+        // a dígitos de propósito: "otp recebido por SMS" não casa (sem dígito logo
+        // após), evitando comer texto benigno. Preserva "otp " ($1), apaga o número.
+        r.push_back({std::regex(
+            std::string(R"((\botp\b\D{0,8}))") + R"(\d{4,12}\b)", icase),
+            std::string("$1") + kRedacted});
+
+        // R2: VCSchema com separador ESPAÇO (fora de "Authorization:" e de
+        // "VCSchema*:"). "VCSchema <b64>", "vcschema <b64>". \b após "VCSchema"
+        // garante que não pega "VCSchemaData"/"VCSchemaCfg" (cobertos acima pela
+        // regra com ':'). O valor é base64-like com 8+ chars (um payload VCSchema é
+        // longo) — o piso de 8 evita redatar uma palavra curta após "VCSchema".
+        r.push_back({std::regex(
+            std::string(R"((\bVCSchema\b\s+))") + R"([A-Za-z0-9+/=_-]{8,})",
+            icase),
+            std::string("$1") + kRedacted});
 
         // JWT (header.payload.signature em base64url). Três segmentos base64url
         // separados por ponto, cada um razoavelmente longo. Pega tokens soltos
