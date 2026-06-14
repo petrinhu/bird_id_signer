@@ -12,6 +12,10 @@
 #   cess_gateway_test.cpp       — Q2: CessGateway REAL via FakeHttpClient (A3, C1).
 #   domain_models_test.cpp      — Q3: modelos de domínio Back + FakeClock (A1/ADR-005/006).
 #   json_serialization_test.cpp — Q3: bids::json parse defensivo + round-trip (F3/ADR-003).
+#   json_utils_test.cpp         — S5(b): parse JSON defensivo CONSOLIDADO (F3/ADR-006):
+#                                 teto de tamanho do payload e do valor string
+#                                 (anti-DoS), robustez adversarial (aninhamento
+#                                 profundo, NUL/binario) — nunca crasha nem vaza.
 #   signature_settings_test.cpp — G9: construtor PURO das opções de assinatura
 #                                 visível (Back / center-bottom / clamp / ADR-013).
 #   pdf_view_geometry_test.cpp  — G12: geometria PURA do viewer (Back / ADR-012):
@@ -53,6 +57,7 @@ add_executable(bird_id_signer_tests
     cess_gateway_test.cpp
     domain_models_test.cpp
     json_serialization_test.cpp
+    json_utils_test.cpp
     signature_settings_test.cpp
     pdf_view_geometry_test.cpp
     certificate_selection_test.cpp

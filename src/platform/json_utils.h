@@ -18,6 +18,7 @@
 #ifndef BIDS_PLATFORM_JSON_UTILS_H
 #define BIDS_PLATFORM_JSON_UTILS_H
 
+#include <cstddef>
 #include <expected>
 #include <optional>
 #include <string>
@@ -47,6 +48,14 @@ inline std::string wrong_type(std::string_view key, std::string_view expected,
            ", encontrou " + std::string{v.type_name()};
 }
 
+// Mensagem padronizada de "tamanho excedido" para um campo. Só números (chave,
+// tamanho observado, teto) — NUNCA o valor do campo (poderia ser segredo).
+inline std::string too_long(std::string_view key, std::size_t got,
+                            std::size_t max_len) {
+    return "campo '" + key_str(key) + "' excede o tamanho permitido (" +
+           std::to_string(got) + " > " + std::to_string(max_len) + ")";
+}
+
 }  // namespace detail
 
 // Parse seguro — JSON malformado vira erro, não exceção que escapa.
@@ -59,6 +68,23 @@ inline std::expected<nlohmann::json, std::string> parse_safe(std::string_view te
     return j;
 }
 
+// Parse seguro COM teto de tamanho do payload (defense-in-depth anti-DoS — S5).
+// O corpo de rede já tem teto natural no transporte, mas explicitar aqui blinda
+// qualquer chamador: um body absurdamente grande (servidor comprometido) é
+// recusado por TAMANHO ANTES de entregar ao parser (sem alocação/CPU à toa).
+// Limite inclusivo: size == max_bytes passa; só estritamente acima recusa.
+// Fail-secure: recusa, não trunca. A mensagem só carrega números (tamanho/teto),
+// nunca o conteúdo (ADR-006).
+inline std::expected<nlohmann::json, std::string>
+parse_safe(std::string_view text, std::size_t max_bytes) {
+    if (text.size() > max_bytes) {
+        return std::unexpected("JSON inválido: payload excede o tamanho "
+                               "permitido (" + std::to_string(text.size()) +
+                               " > " + std::to_string(max_bytes) + " bytes)");
+    }
+    return parse_safe(text);
+}
+
 inline std::expected<std::string, std::string>
 get_string(const nlohmann::json& j, std::string_view key) {
     const auto it = j.find(key);
@@ -69,6 +95,32 @@ get_string(const nlohmann::json& j, std::string_view key) {
         return std::unexpected(detail::wrong_type(key, "string", *it));
     }
     return it->get<std::string>();
+}
+
+// Como get_string, porém com TETO de tamanho do valor (defense-in-depth — S5).
+// Mesmas regras de presença/tipo; adiciona: valor string presente e do tipo
+// certo, mas mais longo que max_len => erro de tamanho (fail-secure: recusa, não
+// trunca). Útil para campos de contrato com comprimento previsível (tcn/UUID,
+// alias, prepared_hash hex) que um servidor comprometido poderia inflar. Mede o
+// tamanho SEM materializar uma cópia do valor (usa a referência interna), para o
+// caso patológico do campo gigante não custar uma alocação só para ser rejeitado.
+// Limite inclusivo: size == max_len passa. A mensagem nunca carrega o valor.
+inline std::expected<std::string, std::string>
+get_string_bounded(const nlohmann::json& j, std::string_view key,
+                   std::size_t max_len) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return std::unexpected(detail::missing(key));
+    }
+    if (!it->is_string()) {
+        return std::unexpected(detail::wrong_type(key, "string", *it));
+    }
+    // get_ref evita copiar o valor só para medir (importa no campo patológico).
+    const std::string& ref = it->get_ref<const std::string&>();
+    if (ref.size() > max_len) {
+        return std::unexpected(detail::too_long(key, ref.size(), max_len));
+    }
+    return ref;
 }
 
 inline std::expected<int, std::string>

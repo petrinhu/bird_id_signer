@@ -44,6 +44,36 @@ using bids::core::HttpResponse;
     return status >= 200 && status < 300;
 }
 
+// Teto de tamanho do corpo de resposta JSON do CESS (defense-in-depth anti-DoS —
+// S5). As respostas reais (tcn/UUID, status, lista de documentos com hash hex)
+// são de ordem de KiB; 8 MiB é folga absurda para qualquer resposta legítima e
+// ainda barra um corpo gigante de servidor comprometido ANTES de parsear. NÃO se
+// aplica ao download_document (bytes binários, não JSON — tem teto próprio no
+// upload e o destino é gravado em streaming).
+constexpr std::size_t kMaxJsonResponseBytes = 8u * 1024u * 1024u;
+
+// Teto do corpo cru anexado a um erro para DIAGNÓSTICO (CessError.body). Um body
+// de erro existe só para ajudar a depurar; não precisa (e não deve) carregar
+// megabytes. Capá-lo ANTES do Redactor evita rodar regex sobre um corpo gigante
+// (um servidor comprometido devolvendo MiB seria, ele próprio, um CPU-DoS via a
+// sanitização) e mantém o erro enxuto. 4 KiB é folga de sobra para um trecho de
+// diagnóstico. Ver S5(b).
+constexpr std::size_t kMaxDiagBodyBytes = 4u * 1024u;
+
+// Trunca o corpo cru a um teto de diagnóstico e SÓ ENTÃO sanitiza (ADR-006).
+// Acima do teto, anexa um marcador de truncamento (metadado, não conteúdo) para
+// deixar explícito que houve corte. Nunca processa mais que kMaxDiagBodyBytes de
+// regex — fail-secure sem virar vetor de DoS de CPU.
+[[nodiscard]] std::string diag_body(std::string_view body) {
+    if (body.size() <= kMaxDiagBodyBytes) {
+        return Redactor::sanitize(body);
+    }
+    std::string out = Redactor::sanitize(body.substr(0, kMaxDiagBodyBytes));
+    out += "...[corpo truncado para diagnostico: " +
+           std::to_string(body.size()) + " bytes]";
+    return out;
+}
+
 // Monta "{base_url}{path}" com path começando por '/'. Remove uma barra final
 // defensiva do base_url para tolerar configuração com barra
 // ("http://cess.local/" + "/revoke").
@@ -197,7 +227,7 @@ CessError CessGateway::http_status_error(const HttpResponse& resp,
         resp.status_code,
         Redactor::sanitize("CESS " + std::string(context) + ": HTTP " +
                            std::to_string(resp.status_code)),
-        Redactor::sanitize(resp.body),
+        diag_body(resp.body),
     };
 }
 
@@ -246,13 +276,14 @@ CessGateway::revoke_session(const bids::shared::SecureString& access_token) {
     // alguns ambientes podem responder 2xx sem corpo estruturado — nesse caso o
     // 2xx já basta (o CESS efetivou o revoke), mas um corpo explícito
     // {"revoked": false} é tratado como falha de aplicação.
-    if (auto parsed = bids::json::parse_safe(resp.body); parsed) {
+    if (auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
+        parsed) {
         if (auto revoked = bids::json::get_bool(*parsed, "revoked"); revoked) {
             if (!*revoked) {
                 CessError err{resp.status_code,
                               Redactor::sanitize(
                                   "revoke_session: CESS retornou revoked=false"),
-                              Redactor::sanitize(resp.body)};
+                              diag_body(resp.body)};
                 if (logger_) logger_->error(err.message);
                 return std::unexpected(std::move(err));
             }
@@ -339,12 +370,12 @@ CessGateway::create_transaction(
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         CessError err{resp.status_code,
                       Redactor::sanitize("create_transaction: resposta JSON "
                                          "inválida: " + parsed.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -355,7 +386,7 @@ CessGateway::create_transaction(
     if (!tcn) {
         CessError err{resp.status_code,
                       Redactor::sanitize("create_transaction: " + tcn.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -365,7 +396,7 @@ CessGateway::create_transaction(
         CessError err{resp.status_code,
                       Redactor::sanitize("create_transaction: " +
                                          cert_alias.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -481,12 +512,12 @@ CessGateway::upload_document(std::string_view tcn,
     }
 
     // --- Parse defensivo da resposta 2xx -------------------------------------
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         CessError err{resp.status_code,
                       Redactor::sanitize("upload_document: resposta JSON "
                                          "inválida: " + parsed.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -497,7 +528,7 @@ CessGateway::upload_document(std::string_view tcn,
     if (!eot) {
         CessError err{resp.status_code,
                       Redactor::sanitize("upload_document: " + eot.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -508,7 +539,7 @@ CessGateway::upload_document(std::string_view tcn,
     if (!mode) {
         CessError err{resp.status_code,
                       Redactor::sanitize("upload_document: " + mode.error()),
-                      Redactor::sanitize(resp.body)};
+                      diag_body(resp.body)};
         if (logger_) logger_->error(err.message);
         return std::unexpected(std::move(err));
     }
@@ -548,13 +579,13 @@ CessGateway::upload_document(std::string_view tcn,
 std::expected<bids::core::TransactionStatus, CessError>
 CessGateway::parse_transaction_status(int http_status, std::string_view context,
                                       const std::string& body) {
-    auto parsed = bids::json::parse_safe(body);
+    auto parsed = bids::json::parse_safe(body, kMaxJsonResponseBytes);
     if (!parsed) {
         return std::unexpected(CessError{
             http_status,
             Redactor::sanitize("CESS " + std::string(context) +
                                ": resposta JSON inválida: " + parsed.error()),
-            Redactor::sanitize(body)});
+            diag_body(body)});
     }
 
     // tcn é obrigatório: identifica a transação que o pipeline está seguindo.
@@ -564,7 +595,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
             http_status,
             Redactor::sanitize("CESS " + std::string(context) + ": " +
                                tcn_field.error()),
-            Redactor::sanitize(body)});
+            diag_body(body)});
     }
 
     // documents[] é o coração da resposta (prepared_hash em C3, result em C5).
@@ -574,7 +605,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
             http_status,
             Redactor::sanitize("CESS " + std::string(context) + ": " +
                                documents.error()),
-            Redactor::sanitize(body)});
+            diag_body(body)});
     }
 
     bids::core::TransactionStatus out;
@@ -587,7 +618,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) + ": " +
                                    status.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
         out.status = *status;
     }
@@ -599,7 +630,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) + ": " +
                                    eot.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
         out.eot = *eot;
     }
@@ -611,7 +642,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": elemento de 'documents' não é um objeto"),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto id = bids::json::get_int(item, "id");
@@ -620,7 +651,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + id.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto status = bids::json::get_string(item, "status");
@@ -629,7 +660,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + status.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto original = bids::json::get_opt_string(item, "original_file_name");
@@ -638,7 +669,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + original.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto prepared_hash = bids::json::get_opt_string(item, "prepared_hash");
@@ -647,7 +678,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + prepared_hash.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto prepared_checksum =
@@ -657,7 +688,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + prepared_checksum.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         auto result = bids::json::get_opt_string(item, "result");
@@ -666,7 +697,7 @@ CessGateway::parse_transaction_status(int http_status, std::string_view context,
                 http_status,
                 Redactor::sanitize("CESS " + std::string(context) +
                                    ": documento: " + result.error()),
-                Redactor::sanitize(body)});
+                diag_body(body)});
         }
 
         out.documents.push_back(bids::core::CessDocument{

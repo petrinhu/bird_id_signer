@@ -57,6 +57,7 @@ using bids::platform::test_doubles::FakeHttpClient;
 using bids::platform::test_doubles::FakeSecretStore;
 using bids::shared::SecureString;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr char kBaseUrl[] = "https://api.birdid.com.br";
 
@@ -197,6 +198,26 @@ TEST(BirdIdPwdAuthorize, ParseiaAccessTokenExpiresInEProviderDaResposta) {
     EXPECT_EQ(res->expires_in, 259200);
     EXPECT_EQ(res->provider, "SOLUTIHOM");
     EXPECT_EQ(res->authorization, "VCSchema dGVzdA==");
+}
+
+TEST(BirdIdPwdAuthorize, RespostaGiganteAcimaDoTetoViraApiErroSemParsear) {
+    // S5(b): defense-in-depth anti-DoS — corpo 2xx absurdamente grande e recusado
+    // por TAMANHO antes do parse, virando ApiError em vez de estourar memoria.
+    // arrange
+    Harness h;
+    std::string gigante = R"({"access_token":")";
+    gigante.append(static_cast<std::size_t>(9) * 1024 * 1024, 'A');  // 9 MiB > 8
+    gigante += R"(","expires_in":1})";
+    h.http->push_response(HttpResponse{200, gigante});
+
+    // act — nao pode crashar nem travar; deve retornar erro.
+    auto res = h.gateway.pwd_authorize(make_pwd_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 200);
+    EXPECT_THAT(res.error().message, Not(HasSubstr("AAAA")));  // ADR-006: nao vaza
+    EXPECT_THAT(res.error().body, HasSubstr("truncado"));      // corpo CAPADO
 }
 
 TEST(BirdIdPwdAuthorize, ToleraStatus201ComoSucessoFamilia2xx) {

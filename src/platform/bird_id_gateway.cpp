@@ -5,6 +5,7 @@
 #include "platform/bird_id_gateway.h"
 
 #include <array>
+#include <cstddef>
 #include <ctime>
 #include <span>
 #include <string>
@@ -28,6 +29,32 @@ using bids::core::HttpResponse;
 // i_http_client.h / C3). Interpretação do corpo fica para cada método.
 [[nodiscard]] bool is_success(int status) noexcept {
     return status >= 200 && status < 300;
+}
+
+// Teto de tamanho do corpo de resposta JSON do Bird-ID (defense-in-depth anti-DoS
+// — S5). As respostas reais (token, lista de certificados com PEM, assinatura
+// base64 com cadeia) ficam na ordem de KiB a dezenas de KiB; 8 MiB é folga
+// absurda para qualquer resposta legítima e ainda recusa um corpo gigante de
+// servidor comprometido ANTES de parsear (sem alocação/CPU à toa).
+constexpr std::size_t kMaxJsonResponseBytes = 8u * 1024u * 1024u;
+
+// Teto do corpo cru anexado a um erro para DIAGNÓSTICO (ApiError.body). Um body
+// de erro existe só para ajudar a depurar; capá-lo ANTES do Redactor evita rodar
+// regex sobre um corpo gigante (CPU-DoS via sanitização de um corpo de servidor
+// comprometido) e mantém o erro enxuto. Ver S5(b).
+constexpr std::size_t kMaxDiagBodyBytes = 4u * 1024u;
+
+// Trunca o corpo cru a um teto de diagnóstico e SÓ ENTÃO sanitiza (ADR-006).
+// Acima do teto, anexa um marcador de truncamento (metadado, não conteúdo).
+// Nunca roda regex sobre mais que kMaxDiagBodyBytes — fail-secure sem CPU-DoS.
+[[nodiscard]] std::string diag_body(std::string_view body) {
+    if (body.size() <= kMaxDiagBodyBytes) {
+        return Redactor::sanitize(body);
+    }
+    std::string out = Redactor::sanitize(body.substr(0, kMaxDiagBodyBytes));
+    out += "...[corpo truncado para diagnostico: " +
+           std::to_string(body.size()) + " bytes]";
+    return out;
 }
 
 // Monta "{base_url}{path}" com path começando por '/'. base_url chega sem barra
@@ -65,7 +92,7 @@ using bids::core::HttpResponse;
     std::string summary = std::string(op) + ": HTTP " +
                           std::to_string(resp.status_code);
 
-    if (auto j = bids::json::parse_safe(resp.body); j) {
+    if (auto j = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes); j) {
         // Campos comuns de erro da API; todos opcionais.
         if (auto m = bids::json::get_opt_string(*j, "message"); m && *m) {
             summary += ": " + **m;
@@ -79,7 +106,7 @@ using bids::core::HttpResponse;
 
     return ApiError{resp.status_code,
                     Redactor::sanitize(summary),
-                    Redactor::sanitize(resp.body)};
+                    diag_body(resp.body)};
 }
 
 // Corpo de sucesso (2xx) que não casa o contrato esperado → ApiError. Preserva o
@@ -89,7 +116,7 @@ using bids::core::HttpResponse;
                                             std::string_view body) {
     std::string msg = std::string(op) + ": resposta inválida (HTTP " +
                      std::to_string(status) + "): " + std::string(reason);
-    return ApiError{status, Redactor::sanitize(msg), Redactor::sanitize(body)};
+    return ApiError{status, Redactor::sanitize(msg), diag_body(body)};
 }
 
 }  // namespace
@@ -149,7 +176,7 @@ BirdIdGateway::pwd_authorize(const PwdAuthorizeRequest& req) {
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code, "pwd_authorize",
                                             parsed.error(), resp.body);
@@ -258,7 +285,7 @@ BirdIdGateway::sign_hash(const SignHashRequest& req) {
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code, "sign_hash",
                                             parsed.error(), resp.body);
@@ -339,7 +366,7 @@ BirdIdGateway::user_discovery(std::string_view cpf_cnpj) {
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code, "user_discovery",
                                             parsed.error(), resp.body);
@@ -403,7 +430,7 @@ BirdIdGateway::certificate_discovery(
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code,
                                             "certificate_discovery",
@@ -498,7 +525,7 @@ BirdIdGateway::start_push(const StartPushRequest& req) {
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code, "start_push",
                                             parsed.error(), resp.body);
@@ -588,7 +615,7 @@ BirdIdGateway::poll_push_token(std::string_view short_token) {
         return std::unexpected(std::move(err));
     }
 
-    auto parsed = bids::json::parse_safe(resp.body);
+    auto parsed = bids::json::parse_safe(resp.body, kMaxJsonResponseBytes);
     if (!parsed) {
         ApiError err = malformed_body_error(resp.status_code, "poll_push_token",
                                             parsed.error(), resp.body);

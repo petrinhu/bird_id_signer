@@ -76,6 +76,7 @@ using bids::platform::LogLevel;
 using bids::platform::test_doubles::FakeHttpClient;
 using bids::shared::SecureString;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr char kBaseUrl[] = "http://cess.local";
 
@@ -454,6 +455,29 @@ TEST(CessCreateTransaction, Sucesso2xxComJsonMalformadoViraCessError) {
     // assert
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().status_code, 201);
+}
+
+TEST(CessCreateTransaction, RespostaGiganteAcimaDoTetoViraCessErroSemParsear) {
+    // S5(b): defense-in-depth anti-DoS — um corpo 2xx absurdamente grande (servidor
+    // comprometido) e recusado por TAMANHO antes do parse, virando CessError em vez
+    // de estourar memoria. Inflamos acima do teto de resposta JSON (8 MiB).
+    // arrange
+    Harness h;
+    std::string gigante = R"({"tcn":"t","certificate_alias":")";
+    gigante.append(static_cast<std::size_t>(9) * 1024 * 1024, 'A');  // 9 MiB > 8
+    gigante += R"("})";
+    h.http->push_response(HttpResponse{201, gigante});
+
+    // act — nao pode crashar nem travar; deve retornar erro.
+    auto res = h.gateway.create_transaction(make_pdf_request());
+
+    // assert
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status_code, 201);
+    // A mensagem nao vaza o conteudo inflado (ADR-006): so fala de tamanho.
+    EXPECT_THAT(res.error().message, Not(HasSubstr("AAAA")));
+    // O corpo de diagnostico foi CAPADO (nao carrega os 9 MiB): marcador de corte.
+    EXPECT_THAT(res.error().body, HasSubstr("truncado"));
 }
 
 // ===========================================================================
