@@ -65,15 +65,16 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | C4 | W9 | Bird-ID | Bird-ID assinar hash: POST /v0/oauth/signature (hashes[], hash_algorithm OID, signature_format=CMS) → raw_signature base64 (herda F4). **Impl completa e segura** (`raw_signature`→`SecureString`, Redactor, parse defensivo, não loga o segredo); cobertura **completa** (16 testes: sucesso extrai raw_signature no SecureString, erros status/transporte, parse defensivo, `raw_signature`/`signatures` ausente, **não-vaza no log**) | Alta | C3, A2, F4 | Média | ✅ Concluído | ✓ |
 | C5 | W10 | CESS | CESS juntar assinatura: POST /join-signature/\<tcn\> (raw_signature + certificates PEM URL-encoded) (herda F4); parse de resposta **compartilhado** com C3 (`parse_transaction_status`, DRY); `raw_signature`/PEM fora de log (ADR-006) | Alta | C4, F4 | Média | ✅ Concluído | ✓ |
 | C6 | W11 | CESS | CESS download documento assinado: GET /file-transfer/\<tcn\>/\<doc_id\> → salva bytes em disco; **anti path-traversal CWE-22** em 3 camadas (basename puro + sem `..` + anti-symlink/contenção canônica não-circular), escrita **atômica** (mkstemp+fsync+rename) perm **0600** (PII), recusa caminho inseguro SEM HTTP. Limitação documentada: symlink no diretório-pai exige base de confiança externa → evoluir API no I1 (ver S5(d)) | Alta | C5, F4 | Baixa | ✅ Concluído | ✓ |
-| G7 | W12 | GUI | Tela de resultado: path do arquivo salvo, checksum, botão abrir pasta, resumo da transação | Alta | C6, G6 | Baixa | ⏳ Pendente | — |
+| G7 | W12 | GUI | Tela de resultado: path do arquivo salvo, checksum, botão abrir pasta, resumo da transação. **FEITO**: `ResultView` (GtkStack sucesso/erro, AdwStatusPage; Abrir pasta/Abrir arquivo/Assinar outro/Voltar; retry só em erro retentável) + wiring `SignView`→I1→progresso→resultado (`sign_flow_ui_logic.h` puro sem gtkmm, 21 testes; `MainWindow::start_sign_flow`/`on_flow_dispatch` via `Glib::Dispatcher` ADR-004, RAII cancel+join; `main.cpp` injeta CessGateway+SystemClock+SignOrchestrator). 415/415 testes. **Achados (gaps de contrato → S13)**: sessão/auth não propaga ao CESS no fluxo real | Alta | C6, G6 | Baixa | ✅ Concluído | — |
 | S5 | W12 | Segurança | Validação de entrada na borda: (a) C6 **anti path-traversal** (basename + sanitização + realpath contido no destino, CWE-22 — **base feita em C6**); (b) **parse JSON defensivo** (try/catch, valida tipo/presença/tamanho, *fail-secure*); (c) **teto de tamanho de upload** em C2; (d) **[DECIDIDO pelo líder 2026-06-14: evoluir]** API de `download_document` → `(tcn, doc_id, base_dir, filename)`, contenção fail-secure no Back + I1 valida a base — fecha o gap de symlink no diretório-pai (achado C6); **(d) FEITO no I1/F8** (API evoluída p/ 4 args, `resolve_dest_path(base,filename)` fail-secure; C6 reescrito sem regressão). (a) anti-path-traversal base em C6 ✅, (c) teto upload em C2 ✅; falta (b) parse JSON defensivo consolidado | Alta | C2, C6, I1 | Média | 🟡 Parcial | — |
 | S10 | W12 | Segurança | **[débito Q1]** Endurecer `Redactor::sanitize()` para **texto livre**: hoje `otp`/`password` fora de JSON (`"chave":"valor"`) e `VCSchema <b64>` com separador espaço (fora de `Authorization:`) não são redatados (ACHADO-R1/R2 do Q1; mitigado — formatos reais já cobertos). Fechar os gaps; os testes de caracterização do Q1 quebram de propósito ao fechar | Baixa | F5, Q1 | Baixa | ⏳ Pendente | — |
 | S12 | W12 | Segurança | **[achado G2-SEC-1]** Hardening do `client_secret`: hoje trafega como `std::string` cru (lido por `resolve_credential`, movido entre threads) antes de virar `SecureString`+`wipe()` — sem `mlock`, risco de cópia SSO/swap na janela curta. Adotar `SecureString` mais cedo (sobrecarga `resolve_credential_secure` ou no caller). Mitigado hoje por `explicit_bzero` + `prctl(PR_SET_DUMPABLE,0)` global + janela curta; `AUD1` valida o resíduo | Média | G2, F6 | Baixa | ⏳ Pendente | — |
 | I1 | W13 | Integração | Orquestrador do fluxo completo no **Mid (`src/app/`)**, **sem gtkmm** (expõe progresso via callback ligado ao `Glib::Dispatcher`): login → selecionar arquivo → C1 → C2 → C3 → C4 → C5 → C6 → G7. Pipeline + `enum class FlowState` + SAGA com **inventário explícito de compensações** (ADR-005); `scope=signature_session` (ADR-008); propaga `std::stop_source` (ADR-004); cada etapa retorna `std::expected<void, StepError>`; retry só em GET idempotente; zeragem de secrets ao fim (ADR-001, ADR-006). **Design: `docs/design/i1-orquestrador.md`** (máquina de estados + SAGA + contratos, 11 fatias TDD = T0); decisões do líder 2026-06-14: API download → base_dir+filename (S5d), timeout 5 min, polling backoff 0.5→8 s; `flow_state_machine` canônico fecha Q5(a). **Pré-req corrigido: I1 não depende de G7** (a Front consome o resultado via callback; testável com fakes) → **desbloqueado** (C6/F4b ✅). **FEITO**: `run()` login→C1→C2→C3(polling)→C4→C5(guard idempotência)→C6→resultado + compensação SAGA reversa (revoke condicional, artefatos expiram) + cancelamento (`SignFlowRunner` RAII) + watchdog 5 min; persiste sessão no keyring; zeragem RAII; 48 testes (= T0) | Alta | C6, F4b | Alta | ✅ Concluído | ✓ |
 | Q5 | W13 | Qualidade | **[débito Q2/Q3]** Fechar achados de testabilidade/design do workflow Q2-Q3: (a) expor no Back função canônica de transição de `FlowState` e de elegibilidade a *retry* (hoje a regra vive em comentário+teste — ACHADO-Q3-1/Q3-2); I1 e os testes passam a consumir a mesma autoridade (anti-DRY); (b) `FakeHttpClient` capturar `extra_headers`+`stop_token` p/ asseverar os 3 schemas de Authorization e a propagação do cancelamento (ACHADO-Q2-FAKE-1); (c) cablar `tests/fixtures/*.json` via `BIDS_FIXTURES_DIR` (testes hoje replicam JSON inline — ACHADO-Q3-3); (d) teste de **integração TLS** no CI (badssl/httpbin) travando VERIFYPEER=1/VERIFYHOST=2 ponta-a-ponta (ACHADO-Q2-HTTP-1, complementa T1). **(a) FEITO**: `flow_state_machine` canônico no Back (I1/F1) — drift Q3-1/Q3-2 morto; (b) FakeHttpClient headers/stop_token, (c) cablar fixtures, (d) teste TLS no CI — pendentes | Média | I1, Q2, Q3 | Média | 🟡 Parcial | — |
-| C7 | W14 | CESS | Validação de assinatura: POST /validator-service (type, signature file, document file para detached) (herda F4) | Média | I1, F4 | Baixa | ⏳ Pendente | — |
+| S13 | W13 | Integração | **[achado G7 — bloqueador do fluxo CESS real]** Propagação de sessão/auth ao CESS, em duas partes: **(a)** persistir o header `authorization` (VCSchema) **e** o `provider` junto do token (hoje `LoginView`/A2 e `SignOrchestrator::persist_session` só gravam `{token, expires_at}`) → `ReusableSession.authorization` chega vazio; **(b)** o orquestrador (Mid, segura `ICessGateway&`) **nunca injeta** o token no gateway antes de C1-C6 → chamadas CESS sairiam sem `Authorization` em produção (`set_access_token` existe no concreto mas não na interface). **(b) exige decisão de design** (promover `set_access_token`/`set_authorization` à `ICessGateway` vs auth por-chamada vs handle concreto no Mid) → **AskUserQuestion ao líder** antes de implementar. Só afeta o fluxo REAL (unit/fakes verdes). **Pré-req de C7/T1** (não há integração em homologação sem auth ponta-a-ponta) | Alta | I1, A2, G8 | Média | 🎨 Pendente design | — |
+| C7 | W14 | CESS | Validação de assinatura: POST /validator-service (type, signature file, document file para detached) (herda F4) | Média | I1, F4, S13 | Baixa | ⏳ Pendente | — |
 | T0 | W14 | Qualidade | Testes unitários do orquestrador I1 + SAGA com *test doubles* (F4b): cada branch de falha e cada compensação, **sem rede** — **entregue COM o I1** (48 testes shift-left: auth/C1-C6, polling com IClock fake, guard de idempotência, compensação, cancelamento, watchdog; ASan/UBSan limpos) | Alta | I1, F4b | Média | ✅ Concluído | ✓ |
-| T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta | Alta | I1 | Média | ⏳ Pendente | — |
+| T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta | Alta | I1, S13 | Média | ⏳ Pendente | — |
 | TST-T7 | W14 | Testes | **[TST]** Scanning de binário: `checksec`/`hardening-check` valida as flags de hardening (S4) no binário de release — **fecha antes de J2** (ver `TESTES.md`) | Média | S4 | Baixa | ⏳ Pendente | — |
 | TST-T2 | W14 | Testes | **[TST]** Análise estática como **gate no CI** (Forgejo F8): `cppcheck` + `clang-tidy` bloqueando *merge*, além do clang-tidy local (ver `TESTES.md`) | Média | F8, I1 | Baixa | ⏳ Pendente | — |
 | TST-T15 | W14 | Testes | **[TST]** Pre-CI: `scripts/preci.sh` espelha a suíte do CI localmente (build + ctest + lint + scan) antes do push (ver `TESTES.md`) | Média | F8 | Baixa | ⏳ Pendente | — |
@@ -118,38 +119,39 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | 4 | G5 | 14 | 13 | 9 | 36 | 3 | 12.0 |
 | 5 | TST-T7 | 10 | 11 | 15 | 36 | 3 | 12.0 |
 | 6 | C4 | 20 | 19 | 16 | 55 | 5 | 11.0 |
-| 7 | G7 | 16 | 15 | 10 | 41 | 4 | 10.3 |
-| 8 | G2 | 18 | 17 | 14 | 49 | 5 | 9.8 |
-| 9 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
-| 10 | C5 | 20 | 19 | 16 | 55 | 6 | 9.2 |
-| 11 | C7 | 12 | 11 | 12 | 35 | 4 | 8.8 |
-| 12 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
-| 13 | S5 | 15 | 16 | 18 | 49 | 6 | 8.2 |
-| 14 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
-| 15 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
-| 16 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
-| 17 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
-| 18 | S10 | 7 | 6 | 9 | 22 | 3 | 7.3 |
-| 19 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
-| 20 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
-| 21 | T0 | 16 | 15 | 18 | 49 | 7 | 7.0 |
-| 22 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
-| 23 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
-| 24 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
-| 25 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
-| 26 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
-| 27 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
-| 28 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
-| 29 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
-| 30 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
-| 31 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
-| 32 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
-| 33 | I1 | 20 | 20 | 18 | 58 | 15 | 3.9 |
-| 34 | Q5 | 9 | 8 | 12 | 29 | 8 | 3.6 |
-| 35 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
-| 36 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
-| 37 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
-| 38 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
-| 39 | G12 | 11 | 9 | 8 | 28 | 14 | 2.0 |
-| 40 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
-| 41 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
+| 7 | S13 | 18 | 18 | 19 | 55 | 5 | 11.0 |
+| 8 | G7 | 16 | 15 | 10 | 41 | 4 | 10.3 |
+| 9 | G2 | 18 | 17 | 14 | 49 | 5 | 9.8 |
+| 10 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
+| 11 | C5 | 20 | 19 | 16 | 55 | 6 | 9.2 |
+| 12 | C7 | 12 | 11 | 12 | 35 | 4 | 8.8 |
+| 13 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
+| 14 | S5 | 15 | 16 | 18 | 49 | 6 | 8.2 |
+| 15 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
+| 16 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
+| 17 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
+| 18 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
+| 19 | S10 | 7 | 6 | 9 | 22 | 3 | 7.3 |
+| 20 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
+| 21 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
+| 22 | T0 | 16 | 15 | 18 | 49 | 7 | 7.0 |
+| 23 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
+| 24 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
+| 25 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
+| 26 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
+| 27 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
+| 28 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
+| 29 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
+| 30 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
+| 31 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
+| 32 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
+| 33 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
+| 34 | I1 | 20 | 20 | 18 | 58 | 15 | 3.9 |
+| 35 | Q5 | 9 | 8 | 12 | 29 | 8 | 3.6 |
+| 36 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
+| 37 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
+| 38 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
+| 39 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
+| 40 | G12 | 11 | 9 | 8 | 28 | 14 | 2.0 |
+| 41 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
+| 42 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
