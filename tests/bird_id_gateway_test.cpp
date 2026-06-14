@@ -16,13 +16,15 @@
 //   - tratamento de erro: HttpError de transporte → ApiError{0,...};
 //     HTTP>=400 → ApiError{status,...}; corpo malformado → ApiError.
 //
-// O FakeHttpClient registra method/url/body de cada chamada (calls()), mas NÃO
-// captura extra_headers — por isso a presença do header "Authorization: Bearer"
-// não é diretamente asserível aqui (ver ACHADO-Q2-FAKE-1 no relatório). Quando o
-// header importa, validamos o que é observável (URL/método/corpo e o efeito).
+// O FakeHttpClient registra method/url/body/headers/stop_token de cada chamada
+// (calls()); a captura de extra_headers (S13) e do stop_token (Q5b) já está
+// disponível. Os testes abaixo focam URL/método/corpo e efeito; o header de auth
+// é exercitado em profundidade na suíte do CessGateway.
 //
-// Segredos são pseudo-valores inline (cobertos pela Allowlist 4 do gitleaks em
-// tests/*_test.cpp) ou vêm da fixture tests/fixtures/token_response.json.
+// A resposta "feliz" de pwd_authorize vem da fixture canônica
+// tests/fixtures/token_response.json (Q5c / ACHADO-Q3-3: single source of truth,
+// carregada via fixture_loader). Demais pseudo-segredos são inline (cobertos pela
+// Allowlist 4 do gitleaks em tests/fixtures/*.json e tests/*_test.cpp).
 
 #include "platform/bird_id_gateway.h"
 
@@ -37,6 +39,7 @@
 #include <gtest/gtest.h>
 
 #include "core/interfaces/i_bird_id_gateway.h"
+#include "fixture_loader.h"
 #include "platform/logger.h"
 #include "platform/test_doubles/fake_http_client.h"
 #include "platform/test_doubles/fake_secret_store.h"
@@ -85,16 +88,18 @@ private:
     std::vector<std::string> messages_;
 };
 
-// Resposta 200 mínima e válida de pwd_authorize (mesmo formato da fixture e do
-// CLAUDE.md). access_token é pseudo (Allowlist 4 gitleaks).
-constexpr char kTokenBody[] = R"({
-  "access_token": "pseudo_at_0c95bfe4d60a3c9f",
-  "expires_in": 259200,
-  "token_type": "bearer",
-  "scope": "signature_session",
-  "provider": "SOLUTIHOM",
-  "Authorization": "VCSchema dGVzdA=="
-})";
+// Resposta 200 válida de pwd_authorize: carregada da fixture canônica
+// tests/fixtures/token_response.json (Q5c — single source of truth). Função (não
+// constexpr) porque lê do disco; devolve o JSON cru. O access_token é o pseudo da
+// fixture ("test_access_token_abc123"); as asserções de valor abaixo usam esse
+// mesmo valor — se a fixture mudar, o teste acompanha (esse é o ponto).
+[[nodiscard]] std::string token_body() {
+    return bids::test::load_fixture("token_response.json");
+}
+
+// Valor do access_token DENTRO da fixture token_response.json — referenciado nas
+// asserções para manter teste e fixture acoplados a uma única fonte.
+constexpr char kFixtureAccessToken[] = "test_access_token_abc123";
 
 // Helper: monta o gateway com fake HTTP e fake store, retornando ponteiros aos
 // fakes para inspeção. O http é shared_ptr (contrato do construtor).
@@ -122,7 +127,7 @@ PwdAuthorizeRequest make_pwd_request() {
 TEST(BirdIdPwdAuthorize, MontaPostJsonParaEndpointCorretoComCamposObrigatorios) {
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{200, kTokenBody});
+    h.http->push_response(HttpResponse{200, token_body()});
     PwdAuthorizeRequest req = make_pwd_request();
 
     // act
@@ -151,7 +156,7 @@ TEST(BirdIdPwdAuthorize, ProviderOmitidoNoCorpoQuandoVazio) {
     // mandar "provider":"" que o backend poderia interpretar errado).
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{200, kTokenBody});
+    h.http->push_response(HttpResponse{200, token_body()});
     PwdAuthorizeRequest req = make_pwd_request();  // provider vazio
 
     // act
@@ -166,7 +171,7 @@ TEST(BirdIdPwdAuthorize, ProviderOmitidoNoCorpoQuandoVazio) {
 TEST(BirdIdPwdAuthorize, ProviderIncluidoNoCorpoQuandoPresente) {
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{200, kTokenBody});
+    h.http->push_response(HttpResponse{200, token_body()});
     PwdAuthorizeRequest req = make_pwd_request();
     req.provider = "SOLUTIHOM";
 
@@ -187,14 +192,14 @@ TEST(BirdIdPwdAuthorize, ProviderIncluidoNoCorpoQuandoPresente) {
 TEST(BirdIdPwdAuthorize, ParseiaAccessTokenExpiresInEProviderDaResposta) {
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{200, kTokenBody});
+    h.http->push_response(HttpResponse{200, token_body()});
 
     // act
     auto res = h.gateway.pwd_authorize(make_pwd_request());
 
     // assert
     ASSERT_TRUE(res.has_value()) << res.error().message;
-    EXPECT_EQ(res->access_token.view(), "pseudo_at_0c95bfe4d60a3c9f");
+    EXPECT_EQ(res->access_token.view(), kFixtureAccessToken);
     EXPECT_EQ(res->expires_in, 259200);
     EXPECT_EQ(res->provider, "SOLUTIHOM");
     EXPECT_EQ(res->authorization, "VCSchema dGVzdA==");
@@ -225,7 +230,7 @@ TEST(BirdIdPwdAuthorize, ToleraStatus201ComoSucessoFamilia2xx) {
     // podem responder 201). is_success() usa [200,300). Travamos o boundary.
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{201, kTokenBody});
+    h.http->push_response(HttpResponse{201, token_body()});
 
     // act
     auto res = h.gateway.pwd_authorize(make_pwd_request());
@@ -240,7 +245,7 @@ TEST(BirdIdPwdAuthorize, PersisteTokenNoKeyringComExpiresAtEnaoPersisteOtp) {
     // NUNCA é persistido. O FakeSecretStore deixa inspecionar o que foi gravado.
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{200, kTokenBody});
+    h.http->push_response(HttpResponse{200, token_body()});
 
     // act
     auto res = h.gateway.pwd_authorize(make_pwd_request());
@@ -251,7 +256,7 @@ TEST(BirdIdPwdAuthorize, PersisteTokenNoKeyringComExpiresAtEnaoPersisteOtp) {
     const auto stored = h.store.read("access_token");
     ASSERT_TRUE(stored.has_value());
     const auto record = nlohmann::json::parse(*stored);
-    EXPECT_EQ(record.at("token"), "pseudo_at_0c95bfe4d60a3c9f");
+    EXPECT_EQ(record.at("token"), kFixtureAccessToken);
     ASSERT_TRUE(record.contains("expires_at"));
     EXPECT_TRUE(record.at("expires_at").is_number_integer());
 
@@ -265,7 +270,7 @@ TEST(BirdIdPwdAuthorize, FalhaDePersistenciaNoKeyringEhDegradacaoNaoFatal) {
     // sucede (o token já está na resposta). store=nullptr simula "sem keyring".
     // arrange
     auto http = std::make_shared<FakeHttpClient>();
-    http->push_response(HttpResponse{200, kTokenBody});
+    http->push_response(HttpResponse{200, token_body()});
     BirdIdGateway gateway{http, /*store=*/nullptr, nullptr, kBaseUrl};
 
     // act

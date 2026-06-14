@@ -82,5 +82,14 @@ target_link_libraries(bird_id_signer_tests PRIVATE
     bird_id_signer_app
 )
 
+# Q5c (ACHADO-Q3-3) — caminho ABSOLUTO das fixtures de teste resolvido em
+# configure-time. tests/fixture_loader.h lê tests/fixtures/*.json por aqui (single
+# source of truth), sem depender do cwd do runner: gtest_discover_tests não garante
+# que o ctest rode a partir da raiz do repo, e o path absoluto vale no build local
+# E no CI. Aspas duplas no valor para que o C++ veja um literal de string.
+target_compile_definitions(bird_id_signer_tests PRIVATE
+    BIDS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
+
 include(GoogleTest)
 gtest_discover_tests(bird_id_signer_tests)

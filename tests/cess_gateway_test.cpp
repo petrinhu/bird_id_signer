@@ -63,6 +63,7 @@
 #include <gtest/gtest.h>
 
 #include "core/interfaces/i_cess_gateway.h"
+#include "fixture_loader.h"
 #include "platform/logger.h"
 #include "platform/test_doubles/fake_http_client.h"
 #include "shared/secure_string.h"
@@ -1324,34 +1325,17 @@ TEST(CessGetTransaction, PreparedHashComTipoErradoViraCessError) {
     EXPECT_EQ(res.error().status_code, 201);
 }
 
-// Cópia INLINE fiel de tests/fixtures/get_transaction_prepared.json. O projeto
-// não wira um path de fixtures no build (ACHADO-Q3-3 — ver json_serialization
-// _test.cpp); inline mantém o teste hermético e alinhado a esse padrão. Documento
-// PENDING que JÁ tem prepared_hash preenchido (o CESS pode preparar o hash antes
-// de marcar "SIGNED") — exatamente o caso que o orquestrador (I1) usa p/ saber
-// que o hash está pronto mesmo antes do status final.
-constexpr char kGetBodyFixture[] = R"({
-  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
-  "status": 200,
-  "eot": true,
-  "documents": [{
-    "id": 0,
-    "original_file_name": "test.pdf",
-    "status": "PENDING",
-    "prepared_hash": "aabbccdd11223344556677889900aabb",
-    "prepared_checksum": "sha256:fixture",
-    "result": "",
-    "lifetime": 86400
-  }]
-})";
-
 TEST(CessGetTransaction, ParseiaCorpoEspelhandoAFixtureDePreparedHash) {
-    // Sanidade com o conteúdo da fixture get_transaction_prepared.json: documento
-    // PENDING que JÁ tem prepared_hash preenchido. Garante que extraímos o hash
-    // mesmo quando o status do documento ainda não é "SIGNED".
+    // Sanidade com o conteúdo REAL da fixture get_transaction_prepared.json (Q5c /
+    // ACHADO-Q3-3 resolvido: carregada via fixture_loader, não mais cópia inline):
+    // documento PENDING que JÁ tem prepared_hash preenchido (o CESS pode preparar o
+    // hash antes de marcar "SIGNED") — exatamente o caso que o orquestrador (I1) usa
+    // p/ saber que o hash está pronto mesmo antes do status final. Garante que
+    // extraímos o hash quando o status do documento ainda não é "SIGNED".
     // arrange
     Harness h;
-    h.http->push_response(HttpResponse{201, kGetBodyFixture});
+    h.http->push_response(
+        HttpResponse{201, bids::test::load_fixture("get_transaction_prepared.json")});
 
     // act
     auto res = h.gateway.get_transaction(kTcn);

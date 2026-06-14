@@ -14,12 +14,15 @@
 //   - mensagens de erro NUNCA carregam o VALOR do campo (só a chave/tipo —
 //     defesa de log, ADR-006).
 //
-// Os payloads válidos abaixo replicam fielmente as fixtures de tests/fixtures/
+// Os payloads válidos "felizes" abaixo vêm DIRETO das fixtures de tests/fixtures/
 // (token_response, signature_response, transaction_response,
-// get_transaction_prepared, join_response). São INLINE de propósito: (1) não há
-// macro de path de fixtures no build atual (ver ACHADO-Q3-3); (2) inline é
-// robusto a cwd; (3) tokens/hashes aqui são PSEUDO-valores de teste, cobertos
-// pela Allowlist do gitleaks (tests/*_test.cpp).
+// get_transaction_prepared) via tests/fixture_loader.h — single source of truth
+// (Q5c / ACHADO-Q3-3 resolvido; antes eram cópias inline que podiam derivar). O
+// path absoluto das fixtures vem de BIDS_FIXTURES_DIR (compile-definition), então
+// independe do cwd do runner. Tokens/hashes são PSEUDO-valores de teste, cobertos
+// pela Allowlist do gitleaks (tests/fixtures/*.json e tests/*_test.cpp).
+// Os casos ADVERSARIAIS (JSON truncado, lixo, NUL, duplicado) seguem inline: são
+// variações inválidas DE PROPÓSITO — as fixtures guardam só os payloads VÁLIDOS.
 //
 // NOTA DE ESCOPO: o parse de DOMÍNIO dos gateways (montar PwdAuthorizeResponse,
 // TransactionStatus, etc. a partir do body) é exercitado pela suíte dos gateways
@@ -35,6 +38,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "fixture_loader.h"
 #include "platform/json_utils.h"
 
 namespace {
@@ -43,42 +47,22 @@ namespace J = bids::json;
 using nlohmann::json;
 
 // ---------------------------------------------------------------------------
-// Cópias inline das fixtures válidas (tests/fixtures/*.json). Servem de entrada
-// "feliz" para parse + extração; pseudo-valores (gitleaks Allowlist 4).
+// Fixtures válidas carregadas de tests/fixtures/*.json (single source of truth).
+// Funções (não constexpr) porque lêem do disco; cada uma devolve o conteúdo cru.
+// Servem de entrada "feliz" para parse + extração; pseudo-valores (gitleaks).
 // ---------------------------------------------------------------------------
-constexpr std::string_view kFixtureToken = R"({
-  "access_token": "test_access_token_abc123",
-  "expires_in": 259200,
-  "token_type": "bearer",
-  "scope": "signature_session",
-  "provider": "SOLUTIHOM",
-  "Authorization": "VCSchema dGVzdA=="
-})";
-
-constexpr std::string_view kFixtureSignature = R"({
-  "certificate_alias": "CERTIFICADO TESTE:12345678900",
-  "signatures": [{ "id": "doc-1", "raw_signature": "dGVzdHNpZ25hdHVyZWJhc2U2NA==" }]
-})";
-
-constexpr std::string_view kFixtureTransaction = R"({
-  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
-  "certificate_alias": "CERTIFICADO TESTE:12345678900"
-})";
-
-constexpr std::string_view kFixtureGetPrepared = R"({
-  "tcn": "3d7a7ab3-4a3f-a0c8-74a1-6b02ae251f74",
-  "status": 200,
-  "eot": true,
-  "documents": [{
-    "id": 0,
-    "original_file_name": "test.pdf",
-    "status": "PENDING",
-    "prepared_hash": "aabbccdd11223344556677889900aabb",
-    "prepared_checksum": "sha256:fixture",
-    "result": "",
-    "lifetime": 86400
-  }]
-})";
+[[nodiscard]] std::string fixture_token() {
+    return bids::test::load_fixture("token_response.json");
+}
+[[nodiscard]] std::string fixture_signature() {
+    return bids::test::load_fixture("signature_response.json");
+}
+[[nodiscard]] std::string fixture_transaction() {
+    return bids::test::load_fixture("transaction_response.json");
+}
+[[nodiscard]] std::string fixture_get_prepared() {
+    return bids::test::load_fixture("get_transaction_prepared.json");
+}
 
 // ===========================================================================
 // parse_safe — malformado/truncado vira erro, NUNCA exceção que escapa
@@ -86,7 +70,7 @@ constexpr std::string_view kFixtureGetPrepared = R"({
 
 TEST(ParseSafe, JsonValidoRetornaObjeto) {
     // arrange / act
-    const auto r = J::parse_safe(kFixtureTransaction);
+    const auto r = J::parse_safe(fixture_transaction());
 
     // assert
     ASSERT_TRUE(r.has_value());
@@ -163,7 +147,7 @@ TEST(ParseSafe, ArrayNoTopoEhJsonValidoMasNaoObjeto) {
 
 TEST(GetString, ExtraiCampoStringPresente) {
     // arrange
-    const auto j = J::parse_safe(kFixtureToken);
+    const auto j = J::parse_safe(fixture_token());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -176,7 +160,7 @@ TEST(GetString, ExtraiCampoStringPresente) {
 
 TEST(GetString, CampoAusenteRetornaErroDeAusencia) {
     // arrange
-    const auto j = J::parse_safe(kFixtureTransaction);
+    const auto j = J::parse_safe(fixture_transaction());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -191,7 +175,7 @@ TEST(GetString, CampoAusenteRetornaErroDeAusencia) {
 TEST(GetString, CampoComTipoErradoRetornaErroDeTipo) {
     // expires_in é número; pedi-lo como string deve falhar (fail-secure).
     // arrange
-    const auto j = J::parse_safe(kFixtureToken);
+    const auto j = J::parse_safe(fixture_token());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -296,7 +280,7 @@ TEST(GetInt, AceitaInteiroSemSinalGrandeDentroDeIntRange) {
 TEST(GetBool, ExtraiBooleanPresente) {
     // eot do CESS é booleano (ver fixture get_transaction_prepared).
     // arrange
-    const auto j = J::parse_safe(kFixtureGetPrepared);
+    const auto j = J::parse_safe(fixture_get_prepared());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -331,7 +315,7 @@ TEST(GetBool, RejeitaStringComoBool) {
 TEST(GetArray, ExtraiArrayPresente) {
     // signatures[] é array (fixture signature_response).
     // arrange
-    const auto j = J::parse_safe(kFixtureSignature);
+    const auto j = J::parse_safe(fixture_signature());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -381,7 +365,7 @@ TEST(GetObject, ExtraiObjetoEArrayNoLugarDeObjetoFalha) {
 
 TEST(GetOptString, CampoPresenteDevolveValor) {
     // arrange
-    const auto j = J::parse_safe(kFixtureToken);
+    const auto j = J::parse_safe(fixture_token());
     ASSERT_TRUE(j.has_value());
 
     // act
@@ -396,7 +380,7 @@ TEST(GetOptString, CampoPresenteDevolveValor) {
 TEST(GetOptString, CampoAusenteEhNulloptLegitimoNaoErro) {
     // Contrato: ausência de campo OPCIONAL é legítima => nullopt, NÃO erro.
     // arrange
-    const auto j = J::parse_safe(kFixtureTransaction);
+    const auto j = J::parse_safe(fixture_transaction());
     ASSERT_TRUE(j.has_value());
 
     // act
