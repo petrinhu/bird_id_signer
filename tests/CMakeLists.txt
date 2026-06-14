@@ -8,6 +8,9 @@
 #   session_store_test.cpp — Q1: contrato ISecretStore + expires_at (ADR-006).
 #                            (nome evita o *secret*/*token* do .gitignore — ACHADO-G1)
 #   http_client_test.cpp        — Q2: CurlHttpClient REAL (Foundation / F2, F2b, S2).
+#   fake_http_client_test.cpp   — Q5b: contrato do test double FakeHttpClient — captura
+#                                 do stop_token (Call::stop) p/ asseverar a propagação
+#                                 do cancelamento cooperativo (ACHADO-Q2-FAKE-1/ADR-004).
 #   bird_id_gateway_test.cpp    — Q2: BirdIdGateway REAL via FakeHttpClient/FakeSecretStore (A2).
 #   cess_gateway_test.cpp       — Q2: CessGateway REAL via FakeHttpClient (A3, C1).
 #   domain_models_test.cpp      — Q3: modelos de domínio Back + FakeClock (A1/ADR-005/006).
@@ -53,6 +56,7 @@ add_executable(bird_id_signer_tests
     redactor_test.cpp
     session_store_test.cpp
     http_client_test.cpp
+    fake_http_client_test.cpp
     bird_id_gateway_test.cpp
     cess_gateway_test.cpp
     domain_models_test.cpp

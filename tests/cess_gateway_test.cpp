@@ -27,12 +27,17 @@
 //     o despacho das chamadas).
 //
 // --- NOTAS (ver relatório, ACHADOS) ----------------------------------------
-//  * Os schemas de Authorization Basic e VCSchema são helpers PRIVADOS/static
-//    (vcschema_header/basic_header) — não acessíveis de fora e não usados por
-//    nenhum método público ainda. Cobrimos o Bearer (usado pelos métodos atuais).
-//  * O FakeHttpClient não captura extra_headers — a string exata do header
-//    Authorization não é asserível aqui; validamos o observável (url/método/corpo
-//    /field/file_path e efeito).
+//  * O FakeHttpClient captura extra_headers (Call::headers, S13) e o stop_token
+//    (Call::stop, Q5b) de cada chamada — então a string exata do header
+//    Authorization É asserível (ver CessSessionAuth) e a (não-)propagação do
+//    stop_token também (ver CessStopTokenPropagation, abaixo).
+//  * ACHADO de produto (Q5b): a interface ICessGateway não recebe stop_token em
+//    nenhum método; o CessGateway chama http_->post_json/get/... SEM repassar
+//    stop (usa o default {}). Logo o cancelamento cooperativo do orquestrador
+//    NÃO chega à transferência HTTP em curso DENTRO de uma etapa do gateway — só
+//    é observado ENTRE etapas (SignOrchestrator::is_cancelled). O teste de
+//    caracterização abaixo TRAVA esse estado atual (stop_possible()==false) para
+//    que conectar o token aos gateways no futuro seja uma mudança VISÍVEL.
 //
 // Segredos são pseudo-valores inline (Allowlist 4 do gitleaks, tests/*_test.cpp).
 
@@ -47,6 +52,7 @@
 #include <iterator>  // std::istreambuf_iterator (leitura binária nos testes C6)
 #include <memory>
 #include <optional>
+#include <stop_token>  // caracterização da (não-)propagação do stop_token (Q5b)
 #include <string>
 #include <string_view>
 #include <vector>
@@ -2528,6 +2534,37 @@ TEST(CessSessionAuth, HeaderEscolhidoSeAplicaATodosOsMetodosCess) {
     EXPECT_TRUE(http->calls().back().has_header_containing(
         "Authorization: VCSchema QUJD"))
         << "o join (C5) também deve carregar o header da sessão";
+}
+
+// ===========================================================================
+// Caracterização (Q5b / ACHADO-Q2-FAKE-1): (não-)propagação do stop_token
+// ===========================================================================
+//
+// O FakeHttpClient agora captura o stop_token recebido (Call::stop). Isto TORNA
+// o fake um instrumento capaz de provar a propagação do cancelamento cooperativo
+// ponta-a-ponta (ADR-004). PORÉM, hoje o CessGateway NÃO recebe stop_token na sua
+// interface pública (ICessGateway) e chama http_->...(url, body, headers) com o
+// default {}. Este teste TRAVA esse estado: a camada HTTP, vista pelo gateway,
+// recebe um token SEM source (stop_possible()==false). Quando/se o stop_token for
+// cabeado nos gateways (decisão de produto a escalar — ver relatório), este teste
+// PASSA A FALHAR e deve ser promovido para asseverar a propagação POSITIVA
+// (stop_possible()==true e stop_requested() conforme o source). É um guard que
+// transforma a dívida arquitetural em mudança visível, não silenciosa.
+TEST(CessStopTokenPropagation, GatewayHojeNaoRepassaStopTokenAoHttp) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{201, kCreateBody});
+
+    // act — não existe parâmetro de stop_token em create_transaction (ICessGateway)
+    auto res = h.gateway.create_transaction(make_pdf_request());
+
+    // assert — a chamada HTTP saiu com o default {} (sem source associado)
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    EXPECT_FALSE(h.http->calls().front().stop_possible())
+        << "ESTADO ATUAL: o gateway não cabeia o stop_token do orquestrador até a "
+           "camada HTTP. Se este EXPECT falhar, o token passou a ser propagado — "
+           "promova o teste para asseverar a propagação positiva (ADR-004).";
 }
 
 }  // namespace

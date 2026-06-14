@@ -39,6 +39,31 @@ public:
         // casos antigos que não inspecionam headers seguem inalterados.
         std::vector<std::string> headers;
 
+        // Cópia do stop_token recebido NO MOMENTO da chamada (Q5b / ACHADO-Q2-FAKE-1).
+        // std::stop_token é barato de copiar (referência contada ao stop_state) e
+        // compartilha o mesmo estado do source — observar stop_requested() aqui
+        // reflete o source original. Capturamos o token (e não só um bool) para que
+        // o teste prove a PROPAGAÇÃO do cancelamento cooperativo ponta-a-ponta
+        // (ADR-004): o stop_token que o chamador passou é o MESMO que chega à
+        // camada HTTP. Default {} (sem stop associado) ⇒ stop_possible()==false.
+        std::stop_token stop;
+
+        // true se a chamada recebeu um stop_token ASSOCIADO a um stop_source (i.e.,
+        // o cancelamento cooperativo está cabeado até aqui). Com o default {} do
+        // contrato, não há source associado ⇒ false. É a asserção central de "o
+        // token chegou à camada HTTP" (distingue "token propagado" de "default").
+        [[nodiscard]] bool stop_possible() const noexcept {
+            return stop.stop_possible();
+        }
+
+        // true se, no instante da chamada, o cancelamento JÁ havia sido pedido no
+        // source. Como o token compartilha o estado do source, isto continua válido
+        // mesmo se inspecionado depois — mas o caso de uso típico é checar logo
+        // após a chamada que abortou cedo.
+        [[nodiscard]] bool stop_requested() const noexcept {
+            return stop.stop_requested();
+        }
+
         // true se ALGUM header capturado contém `needle` como substring. Conveniência
         // p/ testes do header de auth (S13) — evita varrer o vetor no caso de uso.
         [[nodiscard]] bool has_header_containing(std::string_view needle) const {
@@ -77,9 +102,9 @@ public:
     [[nodiscard]] std::expected<bids::core::HttpResponse, bids::core::HttpError>
     get(std::string_view url,
         std::span<const std::string> extra_headers = {},
-        std::stop_token /*stop*/ = {}) override {
+        std::stop_token stop = {}) override {
         calls_.push_back(Call{"GET", std::string(url), {}, {},
-                              copy_headers(extra_headers)});
+                              copy_headers(extra_headers), std::move(stop)});
         return dequeue();
     }
 
@@ -87,9 +112,9 @@ public:
     post_json(std::string_view url,
               std::string_view body,
               std::span<const std::string> extra_headers = {},
-              std::stop_token /*stop*/ = {}) override {
+              std::stop_token stop = {}) override {
         calls_.push_back(Call{"POST_JSON", std::string(url), std::string(body),
-                              {}, copy_headers(extra_headers)});
+                              {}, copy_headers(extra_headers), std::move(stop)});
         return dequeue();
     }
 
@@ -98,10 +123,10 @@ public:
                    const std::filesystem::path& file_path,
                    std::string_view field_name,
                    std::span<const std::string> extra_headers = {},
-                   std::stop_token /*stop*/ = {}) override {
+                   std::stop_token stop = {}) override {
         calls_.push_back(Call{"POST_MULTIPART", std::string(url),
                               file_path.string(), std::string(field_name),
-                              copy_headers(extra_headers)});
+                              copy_headers(extra_headers), std::move(stop)});
         return dequeue();
     }
 
