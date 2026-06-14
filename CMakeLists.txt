@@ -40,6 +40,12 @@ pkg_check_modules(GTKMM      REQUIRED gtkmm-4.0)
 pkg_check_modules(LIBADWAITA REQUIRED libadwaita-1)
 pkg_check_modules(LIBCURL    REQUIRED libcurl)
 pkg_check_modules(LIBSECRET  REQUIRED libsecret-1)
+# poppler-glib (G12 / ADR-012): visualizador PDF embutido. Lib de SISTEMA (a
+# mesma do Evince) via PkgConfig — segue o ADR-002, NÃO entra no FetchContent.
+pkg_check_modules(POPPLER_GLIB REQUIRED poppler-glib)
+# OpenSSL/libcrypto (G5): parse de PEM (CN + validade) na Foundation. Já presente
+# no sistema (transitivo de libcurl); usado diretamente pelo pem_certificate_parser.
+find_package(OpenSSL REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Dependências VENDORADAS via FetchContent (ADR-002, ADR-003, S6 supply chain).

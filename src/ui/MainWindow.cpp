@@ -146,8 +146,12 @@ void MainWindow::setup_view_stack(GtkWidget* toolbar_view) {
         adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
                                  make_login_placeholder(), kViewLoginName);
     }
+    // G4/G5/G9/G12 — tela de assinatura real (Layout B: viewer PDF + form). O
+    // gateway A5 (certificate-discovery) alimenta o dropdown de certificado (G5);
+    // sem ele, o dropdown fica desabilitado mas o resto da tela funciona.
+    m_sign_view = std::make_unique<ui::SignView>(m_gateway);
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
-                             make_sign_placeholder(), kViewSignName);
+                             m_sign_view->widget(), kViewSignName);
     adw_view_stack_add_named(ADW_VIEW_STACK(m_view_stack),
                              make_result_placeholder(), kViewResultName);
 
@@ -201,6 +205,18 @@ void MainWindow::check_session_on_startup() {
     }
     const int days = static_cast<int>(remaining_secs / 86400);
     update_session_badge(true, days);
+
+    // G5 — sessão válida: lista os certificados (A5) para o dropdown da tela de
+    // assinar. O token é lido aqui e repassado direto ao gateway via SignView;
+    // não fica retido (ADR-006). Token ausente/malformado: a SignView segue com
+    // o dropdown desabilitado (load não é chamado).
+    if (m_sign_view) {
+        auto token = bids::json::get_string(*json, "token");
+        if (token) {
+            m_sign_view->load_certificates(bids::shared::SecureString(*token));
+        }
+    }
+
     // Sessão reutilizável (signature_session, ADR-008): pula o Login.
     navigate_to(View::Sign);
 }
@@ -236,14 +252,6 @@ GtkWidget* MainWindow::make_login_placeholder() {
     adw_status_page_set_title(ADW_STATUS_PAGE(page), "Login");
     adw_status_page_set_icon_name(ADW_STATUS_PAGE(page),
                                   "dialog-password-symbolic");
-    return page;
-}
-
-GtkWidget* MainWindow::make_sign_placeholder() {
-    GtkWidget* page = adw_status_page_new();
-    adw_status_page_set_title(ADW_STATUS_PAGE(page), "Assinar Documento");
-    adw_status_page_set_icon_name(ADW_STATUS_PAGE(page),
-                                  "document-send-symbolic");
     return page;
 }
 

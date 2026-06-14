@@ -11,6 +11,7 @@
 #include "core/interfaces/i_bird_id_gateway.h"
 #include "core/interfaces/i_secret_store.h"
 #include "ui/LoginView.h"
+#include "ui/SignView.h"
 
 // Camada Front (ADR-001): apenas UI, nenhum tipo de domínio.
 //
@@ -68,6 +69,7 @@ private:
     bids::core::ISecretStore* m_store{nullptr};  // para o SettingsDialog (G3)
     bids::core::IBirdIdGateway* m_gateway{nullptr};  // para o LoginView (G2)
     std::unique_ptr<ui::LoginView> m_login_view;  // G2 — tela de login real
+    std::unique_ptr<ui::SignView> m_sign_view;    // G4/G5/G9/G12 — tela de assinar
     GtkWidget* m_dynamic_title{nullptr};  // AdwWindowTitle: badge de sessão (G8)
     GtkWidget* m_logout_btn{nullptr};     // botão de logout (G8)
 
@@ -93,9 +95,10 @@ private:
     void update_session_badge(bool has_session, int days);
     static void on_logout_clicked(GtkButton* btn, gpointer data);
 
-    // Widgets placeholder de cada view (substituídos em G2/G4/G7).
+    // Widgets placeholder de cada view (substituídos em G2/G4/G7). A tela de
+    // assinar (G4/G5/G9/G12) já usa a SignView real; só Login (fallback sem
+    // gateway) e Result (até G7) mantêm placeholder.
     static GtkWidget* make_login_placeholder();
-    static GtkWidget* make_sign_placeholder();
     static GtkWidget* make_result_placeholder();
 };
 

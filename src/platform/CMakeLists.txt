@@ -11,6 +11,7 @@ add_library(bird_id_signer_platform STATIC
     keyring_store.cpp
     cess_gateway.cpp
     bird_id_gateway.cpp
+    pem_certificate_parser.cpp
 )
 
 target_include_directories(bird_id_signer_platform PUBLIC
@@ -25,6 +26,7 @@ target_link_libraries(bird_id_signer_platform PUBLIC
     nlohmann_json::nlohmann_json
     ${LIBCURL_LIBRARIES}
     ${LIBSECRET_LIBRARIES}
+    OpenSSL::Crypto              # G5: parse de PEM (pem_certificate_parser)
 )
 
 target_link_directories(bird_id_signer_platform PUBLIC

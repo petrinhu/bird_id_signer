@@ -14,6 +14,12 @@
 #   json_serialization_test.cpp — Q3: bids::json parse defensivo + round-trip (F3/ADR-003).
 #   signature_settings_test.cpp — G9: construtor PURO das opções de assinatura
 #                                 visível (Back / center-bottom / clamp / ADR-013).
+#   pdf_view_geometry_test.cpp  — G12: geometria PURA do viewer (Back / ADR-012):
+#                                 zoom fit/in/out, conversao viewport<->PDF (eixo
+#                                 y invertido), drag da rubrica -> sign_x/y, clamp.
+#   certificate_selection_test.cpp — G5: logica PURA do dropdown de certificado
+#                                 (Back): montar opcoes de A5, selecionar, formatar
+#                                 subtitulo CN/validade, parser de PEM injetavel.
 #   sign_flow_contracts_test.cpp — F2: contratos de entrada/evento do I1 (Mid):
 #                                 SignFlowRequest move-only, ProgressEvent sem
 #                                 segredo, SignFlowResult (ADR-001/006).
@@ -43,6 +49,8 @@ add_executable(bird_id_signer_tests
     domain_models_test.cpp
     json_serialization_test.cpp
     signature_settings_test.cpp
+    pdf_view_geometry_test.cpp
+    certificate_selection_test.cpp
     sign_flow_contracts_test.cpp
     sign_orchestrator_test.cpp
     sign_flow_runner_test.cpp

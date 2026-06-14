@@ -30,12 +30,14 @@ add_executable(bird_id_signer
 target_include_directories(bird_id_signer PRIVATE
     ${GTKMM_INCLUDE_DIRS}
     ${LIBADWAITA_INCLUDE_DIRS}
+    ${POPPLER_GLIB_INCLUDE_DIRS}     # G12: viewer PDF (poppler-glib + cairo)
     ${CMAKE_SOURCE_DIR}/src          # permite #include "shared/...", "platform/...", "core/..."
 )
 
 target_link_directories(bird_id_signer PRIVATE
     ${GTKMM_LIBRARY_DIRS}
     ${LIBADWAITA_LIBRARY_DIRS}
+    ${POPPLER_GLIB_LIBRARY_DIRS}
 )
 
 target_link_libraries(bird_id_signer PRIVATE
@@ -45,10 +47,12 @@ target_link_libraries(bird_id_signer PRIVATE
     bird_id_signer_app
     ${GTKMM_LIBRARIES}
     ${LIBADWAITA_LIBRARIES}
+    ${POPPLER_GLIB_LIBRARIES}        # G12
     nlohmann_json::nlohmann_json
 )
 
 target_compile_options(bird_id_signer PRIVATE
     ${GTKMM_CFLAGS_OTHER}
     ${LIBADWAITA_CFLAGS_OTHER}
+    ${POPPLER_GLIB_CFLAGS_OTHER}
 )

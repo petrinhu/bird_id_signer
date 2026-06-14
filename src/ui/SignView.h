@@ -2,21 +2,43 @@
 #pragma once
 #include <adwaita.h>
 #include <gtk/gtk.h>
+#include <poppler.h>
+
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
+#include <vector>
 
+#include "core/certificate_selection.h"
+#include "core/interfaces/i_bird_id_gateway.h"
 #include "core/interfaces/i_cess_gateway.h"
+#include "core/pdf_view_geometry.h"
 
 namespace ui {
 
-// Tela de seleção de arquivo, tipo de assinatura e opções de assinatura visível
-// (camada Front — ADR-001). A view é casca fina: coleta inputs e delega. Toda a
-// regra de negócio de G9 (posição center-bottom, clamp, defaults) vive na função
-// pura bids::core::montar_assinatura_visivel (Back), aqui apenas invocada.
+// Tela de assinatura em Layout B (Front — ADR-001 / ADR-012):
+//   - topo: visualizador PDF embutido (poppler-glib + cairo numa GtkDrawingArea)
+//     com zoom (in/out/ajustar largura), navegacao de pagina e overlay de rubrica
+//     ARRASTAVEL (drag-to-position) que reescreve x/y de G9.
+//   - base: formulario (selecao de arquivo, tipo, certificado G5, opcoes de
+//     assinatura visivel G9).
+//
+// A view e casca fina: toda a regra de negocio pura vive no Back —
+//   * geometria do viewer ........ bids::core::pdf_view_geometry (G12)
+//   * posicao center-bottom/clamp  bids::core::montar_assinatura_visivel (G9)
+//   * selecao/format. de cert .... bids::core::certificate_selection (G5)
+// Aqui apenas renderiza, captura gestos e delega.
 class SignView {
 public:
-    SignView();
+    // gateway (A5): IBirdIdGateway usado para listar certificados
+    // (certificate-discovery) ao montar o dropdown G5. Opcional — sem ele o
+    // dropdown fica vazio/desabilitado (testes / wiring incompleto).
+    explicit SignView(bids::core::IBirdIdGateway* gateway = nullptr);
+    ~SignView();
+
+    SignView(const SignView&) = delete;
+    SignView& operator=(const SignView&) = delete;
 
     GtkWidget* widget() const { return m_root; }
 
@@ -26,51 +48,112 @@ public:
     void set_on_file_picked(FilePicked cb);
     void set_on_type_changed(TypeChanged cb);
 
-    // G9 — opções de assinatura visível prontas para o CreateTransactionRequest
-    // (C1, via orquestrador Mid futuro I1). Lê o estado atual dos controles e
-    // delega à função pura do Back. Só faz sentido para PDF; o orquestrador
-    // ignora quando o tipo não é PdfSignature/PAdES.
-    //
-    // TODO(G12): enquanto não há visualizador PDF embutido, a posição usa a
-    // dimensão default A4 retrato (595 x 842 pt). G12 passará a dimensão real da
-    // página e habilitará o arraste da rubrica, recalculando x/y.
+    // G5 — alias do certificado atualmente selecionado no dropdown (vazio se
+    // nenhum). Alimenta o certificate_alias do fluxo (C1/C4, via I1).
+    [[nodiscard]] std::string current_certificate_alias() const;
+
+    // G9/G12 — opcoes de assinatura visivel prontas para o CreateTransactionRequest
+    // (C1, via I1). Le o estado dos controles e delega a funcao pura do Back.
+    // Quando ha PDF carregado, usa a dimensao REAL da pagina e, se o usuario
+    // arrastou a rubrica, a posicao escolhida (G12); senao, center-bottom default
+    // (G9). So faz sentido para PDF; o orquestrador ignora para outros tipos.
     [[nodiscard]] bids::core::SignatureSettings current_signature_settings() const;
 
+    // Token de sessao para A5. A casca chama certificate-discovery sob demanda;
+    // o token nao e persistido aqui (ADR-006) — so repassado ao gateway.
+    void load_certificates(const bids::core::SecureString& access_token);
+
+    // G12 — abre um PDF no viewer (ou exibe o placeholder para nao-PDF). Chamado
+    // ao escolher o arquivo. Publico para o orquestrador/testes manuais tambem
+    // poderem dirigir o viewer.
+    void open_document(const std::filesystem::path& path);
+
 private:
-    GtkWidget* m_root{nullptr};
+    bids::core::IBirdIdGateway* m_gateway{nullptr};
+
+    GtkWidget* m_root{nullptr};            // GtkBox vertical (viewer + form)
     GtkWidget* m_file_label{nullptr};
     GtkWidget* m_type_combo{nullptr};
 
-    // Controles do painel de assinatura visível (G9).
-    GtkWidget* m_visivel_switch{nullptr};   // AdwSwitchRow "Mostrar assinatura…"
-    GtkWidget* m_motivo_row{nullptr};        // AdwEntryRow "Motivo"
-    GtkWidget* m_local_row{nullptr};         // AdwEntryRow "Local"
-    GtkWidget* m_contato_row{nullptr};       // AdwEntryRow "Contato"
-    GtkWidget* m_pagina_spin{nullptr};       // AdwSpinRow "Página"
-    GtkWidget* m_imagem_row{nullptr};        // AdwActionRow imagem (Avançado)
-    std::filesystem::path m_imagem_png_path; // PNG opcional escolhido (override)
+    // ── Viewer PDF (G12) ──────────────────────────────────────────────────
+    GtkWidget* m_viewer_stack{nullptr};   // GtkStack: "pdf" <-> "placeholder"
+    GtkWidget* m_drawing_area{nullptr};   // GtkDrawingArea (render da pagina)
+    GtkWidget* m_page_label{nullptr};     // "Pagina X de N"
+    GtkWidget* m_prev_btn{nullptr};
+    GtkWidget* m_next_btn{nullptr};
+
+    PopplerDocument* m_doc{nullptr};      // documento aberto (nullptr se nao-PDF)
+    PopplerPage* m_page{nullptr};         // pagina atual renderizada
+    int m_page_index{0};                  // indice 0-based da pagina visivel
+    int m_page_count{0};
+    double m_zoom{1.0};
+    bids::core::DimensaoPagina m_page_dim{};  // dimensao da pagina atual (pt)
+
+    // Posicao da rubrica escolhida por arraste (G12). Vazio => center-bottom
+    // default (G9) calculado da dimensao da pagina.
+    std::optional<bids::core::PosicaoRubricaPdf> m_drag_pos;
+
+    // Estado do gesto de arraste em andamento (canto sup-esq inicial do retangulo).
+    bool m_dragging{false};
+    bids::core::RetanguloRubrica m_drag_rect_inicio{};
+
+    // ── Controles do painel de assinatura visivel (G9) ────────────────────
+    GtkWidget* m_visivel_switch{nullptr};
+    GtkWidget* m_motivo_row{nullptr};
+    GtkWidget* m_local_row{nullptr};
+    GtkWidget* m_contato_row{nullptr};
+    GtkWidget* m_pagina_spin{nullptr};
+    GtkWidget* m_imagem_row{nullptr};
+    std::filesystem::path m_imagem_png_path;
+
+    // ── Dropdown de certificado (G5) ──────────────────────────────────────
+    GtkWidget* m_cert_combo{nullptr};               // AdwComboRow
+    std::vector<bids::core::CertificateOption> m_cert_options;
 
     FilePicked  m_on_file_picked;
     TypeChanged m_on_type_changed;
 
-    // Chamado pelo GtkFileDialog ao concluir a seleção do documento.
-    static void on_file_dialog_response(GObject* src, GAsyncResult* res, gpointer self);
+    // build helpers
+    void build_viewer(GtkWidget* container);
+    void build_form(GtkWidget* container);
+    void build_certificate_group(GtkWidget* page);     // G5
+    void build_visible_signature_group(GtkWidget* page);
 
-    // Chamado pela AdwComboRow ao mudar de item.
-    static void on_combo_notify_selected(GObject* obj, GParamSpec* pspec, gpointer self);
+    // viewer helpers (G12)
+    void close_document();                  // libera m_doc/m_page
+    void render_current_page();             // recalcula tamanho/redesenha
+    void go_to_page(int index);
+    void update_page_label();
+    bids::core::PageGeometry current_geometry() const;
 
-    // Chamado pelo botão "Escolher…" do documento.
+    // G5 helpers
+    void rebuild_certificate_rows();        // popula a AdwComboRow de m_cert_options
+    void update_certificate_subtitle();     // subtitulo dinamico do selecionado
+
+    // GTK callbacks (static — assinatura GCallback) -------------------------
     static void on_choose_clicked(GtkButton* btn, gpointer self);
-
-    // Chamado pelo botão "Escolher imagem…" (sub-seção Avançado).
+    static void on_file_dialog_response(GObject* src, GAsyncResult* res, gpointer self);
+    static void on_combo_notify_selected(GObject* obj, GParamSpec* pspec, gpointer self);
     static void on_choose_image_clicked(GtkButton* btn, gpointer self);
-
-    // Chamado pelo GtkFileDialog ao concluir a seleção da imagem PNG.
     static void on_image_dialog_response(GObject* src, GAsyncResult* res, gpointer self);
 
-    // Constrói o grupo de opções de assinatura visível (G9). Extraído para
-    // manter o construtor legível.
-    void build_visible_signature_group(GtkWidget* page);
+    // G5
+    static void on_cert_combo_notify_selected(GObject* obj, GParamSpec* pspec, gpointer self);
+
+    // G12 viewer
+    static void on_zoom_in_clicked(GtkButton* btn, gpointer self);
+    static void on_zoom_out_clicked(GtkButton* btn, gpointer self);
+    static void on_zoom_fit_clicked(GtkButton* btn, gpointer self);
+    static void on_prev_page_clicked(GtkButton* btn, gpointer self);
+    static void on_next_page_clicked(GtkButton* btn, gpointer self);
+    static void on_draw(GtkDrawingArea* area, cairo_t* cr, int width, int height,
+                        gpointer self);
+    static void on_drag_begin(GtkGestureDrag* gesture, double start_x, double start_y,
+                              gpointer self);
+    static void on_drag_update(GtkGestureDrag* gesture, double offset_x, double offset_y,
+                               gpointer self);
+    static void on_drag_end(GtkGestureDrag* gesture, double offset_x, double offset_y,
+                            gpointer self);
 };
 
 }  // namespace ui
