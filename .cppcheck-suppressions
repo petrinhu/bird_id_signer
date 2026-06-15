@@ -1,0 +1,39 @@
+# cppcheck -- supressoes do bird_id_signer (gate TST-T2)
+#
+# Politica: supressao MINIMA e justificada. Nunca suprimir uma classe de bug que
+# possa esconder defeito real de amanha. Cada entrada abaixo casa por id (e por
+# arquivo quando o id e generico). Achados reais (uninit member, missing override)
+# foram CORRIGIDOS no codigo, nao suprimidos.
+#
+# Reauditar local:
+#   scripts/static_analysis.sh
+
+# --- Ruido de toolchain / headers de sistema (nao e nosso codigo) -----------
+# Os headers do GTK/glib/freetype/sigc++ disparam achados que nao controlamos.
+missingIncludeSystem
+# cppcheck nao resolve 100% das macros de versao do libadwaita (ADW_CHECK_VERSION)
+# nem alguns construtos de macro do GTK -> syntaxError espurio nas TUs de ui/.
+# Nao mascara bug nosso: e limite do parser do cppcheck sobre macro de sistema.
+syntaxError
+
+# --- C API do GTK4: casts de macro inevitaveis na camada Front (ui/) ---------
+# GTK_WIDGET()/GTK_WINDOW()/G_CALLBACK()/etc. expandem para cast estilo-C dentro
+# do nosso .cpp. Sao a unica forma de usar a API C do GTK4 a partir de C++; nao
+# ha alternativa sem abandonar GTK. Escopado a src/ui/ para nao afrouxar o resto.
+cstyleCast:src/ui/*
+dangerousTypeCast:src/ui/*
+
+# --- Callbacks: ownership intencional por valor (thread / assinatura de ponteiro)
+# do_login/start_qr_flow/run_qr_polling recebem por valor de PROPOSITO: o
+# parametro e movido para dentro de std::thread (a thread precisa do ownership).
+# const ref quebraria o move. cppcheck ja sinaliza "seems to be a callback".
+passedByValueCallback:src/ui/LoginView.cpp
+passedByValue:src/ui/LoginView.cpp
+# xfer_should_abort e callback do libcurl (CURLOPT_XFERINFOFUNCTION): a assinatura
+# e fixada pelo libcurl; const no ponteiro exigiria cast do ponteiro de funcao.
+constParameterCallback:src/platform/http_client.cpp
+
+# --- Style opinativo que piora legibilidade aqui ----------------------------
+# "use std::find_if/transform" em loops pequenos e claros: troca legibilidade por
+# densidade sem ganho real. Mantido como loop explicito de proposito.
+useStlAlgorithm

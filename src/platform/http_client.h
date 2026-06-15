@@ -69,7 +69,7 @@ public:
     // um handle easy próprio. Lança std::runtime_error se a inicialização do
     // libcurl falhar (defeito de ambiente que o caller deve tratar).
     CurlHttpClient();
-    ~CurlHttpClient();
+    ~CurlHttpClient() override;
 
     // Move-only: o handle libcurl é um recurso único e não copiável.
     CurlHttpClient(CurlHttpClient&&) noexcept;

@@ -33,7 +33,7 @@ enum class SecretErrorKind {
 };
 
 struct SecretError {
-    SecretErrorKind kind;
+    SecretErrorKind kind{};  // value-init (defensivo; cppcheck uninitMemberVarNoCtor)
     std::string message;  // detalhe humano; NUNCA conter o valor do segredo
 };
 

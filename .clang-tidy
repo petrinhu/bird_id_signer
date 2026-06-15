@@ -1,0 +1,46 @@
+# clang-tidy -- bird_id_signer (gate TST-T2)
+#
+# Conjunto CONSERVADOR e acionavel: bugs reais e clareza, sem checks ruidosos
+# que travariam o gate por estilo opinativo ou exigiriam reescrita ampla.
+#
+# Habilitado:
+#   bugprone-*           -> bugs de verdade (use-after-move, sizeof errado, ...)
+#   clang-analyzer-*     -> analise de fluxo (null deref, leak, ...)
+#   performance-*        -> copias evitaveis, move faltando
+#   modernize-use-override / -use-nullptr / -use-using -> baixo risco, alto sinal
+#   misc-*               -> ex.: definicoes em header, includes nao usados
+#
+# Desligado (com motivo, em -*):
+#   *-magic-numbers          -> ruido enorme em UI/geometria (coordenadas, zoom)
+#   *-vararg                  -> APIs C do GTK/glib/curl usam varargs
+#   *-easily-swappable-...    -> muitos ctors de DTO com strings irmas
+#   *-narrowing-conversions   -> conversoes int/double da geometria do viewer
+#   modernize-use-trailing-return-type / -avoid-c-arrays -> estilo, nao bug
+#   readability-* (massa)     -> deixamos so identifier-naming opcional fora
+#   misc-non-private-member-variables-in-classes -> structs DTO sao publicas
+#   bugprone-easily-swappable-parameters -> idem easily-swappable
+#   misc-include-cleaner      -> falso-positivo com headers gerados do GTK/gtkmm
+#
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  modernize-use-override,
+  modernize-use-nullptr,
+  modernize-use-using,
+  misc-definitions-in-headers,
+  misc-unused-using-decls,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -misc-include-cleaner,
+  -misc-non-private-member-variables-in-classes
+
+# Diagnosticos so dos NOSSOS headers (src/); ignora system/_deps. O gate
+# (scripts/static_analysis.sh) passa -header-filter coerente.
+HeaderFilterRegex: '.*/src/.*'
+
+# Avisos viram erro NO GATE via -warnings-as-errors no script; aqui mantemos o
+# default para uso interativo (dev ve o aviso sem o build explodir localmente).
+WarningsAsErrors: ''

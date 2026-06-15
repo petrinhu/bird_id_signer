@@ -42,7 +42,7 @@ namespace bids::core {
 // Resposta de transporte bem-sucedido (a conexão completou e houve resposta
 // HTTP). status_code pode ser 2xx/4xx/5xx — interpretação é do gateway.
 struct HttpResponse {
-    int status_code;
+    int status_code{0};  // value-init (defensivo; cppcheck uninitMemberVarNoCtor)
     std::string body;
 };
 
@@ -56,7 +56,7 @@ enum class HttpErrorKind {
 };
 
 struct HttpError {
-    HttpErrorKind kind;
+    HttpErrorKind kind{};  // value-init (defensivo; cppcheck uninitMemberVarNoCtor)
     std::string message;  // detalhe sanitizável; sem segredos/PII (ADR-006)
     int curl_code{0};     // CURLcode bruto para diagnóstico (0 = não aplicável)
 };
