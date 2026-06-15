@@ -48,6 +48,8 @@ Decisões aprovadas pelo líder supremo (petrus) via AskUserQuestion. **Fonte ca
 
 ## API Bird-ID Cloud — Referência Completa
 
+> **Referência VERIFICADA (2026-06-15):** os blocos de API abaixo têm imprecisões pontuais corrigidas no crawl completo da doc oficial — ver **`docs/vaultid-referencia-completa.md`** (101/101 páginas), `docs/vaultid-codigos-retorno.md` e `docs/vaultid-homologacao-pedido.md`. Correções a aplicar/confirmar no T1 estão rastreadas em **S18** (ex.: VCSchema = `base64("PROVIDER-|ACCESSTOKEN")`; user-discovery exige `client_id`+`client_secret` no body; status = `SIGNED`/`WAITING`/`ERROR`; token CESS pode expirar em ~900 s; join pode gerar novo TCN). **ACT** está tecnicamente disponível (CESS `tsaAdapter`/Gateway-ACT) — o "sem carimbo" do ADR-013 é decisão de política consciente, revisável.
+
 Base URL produção: `https://api.birdid.com.br/v0`
 Base URL homologação: `https://apihom.birdid.com.br/v0`
 
