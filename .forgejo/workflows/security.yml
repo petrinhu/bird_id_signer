@@ -145,3 +145,78 @@ jobs:
           name: osv-scanner-sarif
           path: osv.sarif.json
           if-no-files-found: ignore
+
+  # ===========================================================================
+  # Hardening scan (TST-T7) — prova que o S4 sobreviveu no binario de Release
+  # ===========================================================================
+  # O S4 (CMakeLists.txt) aplica Full RELRO, PIE, stack-protector-strong,
+  # stack-clash, CET (IBT+SHSTK), _FORTIFY_SOURCE=3 e noexecstack — mas SO em
+  # Release/RelWithDebInfo. "Aplicar a flag no CMake" e "a flag chegou ao ELF"
+  # sao coisas diferentes: um link mal escopado, um override de toolchain ou
+  # uma regressao no CMakeLists pode silenciosamente desligar uma mitigacao. Este
+  # job compila Release e roda scripts/scan_hardening.sh, que LE o ELF (readelf)
+  # e FALHA (exit 1) se qualquer flag obrigatoria faltar — gate fail-secure.
+  #
+  # Mesmo script do pre-CI local (scripts/preci.sh, TST-T15): CI e dev rodam a
+  # MESMA verificacao, sem divergencia. O scan usa readelf (binutils, sempre
+  # presente onde se compila) como veredito; checksec entra so como conferencia
+  # legivel quando disponivel.
+  hardening-scan:
+    name: "Hardening scan do binario (TST-T7 / valida S4)"
+    runs-on: codeberg-small
+    container:
+      image: fedora:41              # mesmo ecossistema do build/empacotamento
+    steps:
+      - name: Preparar container (git + CA roots)
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            git-core ca-certificates
+          update-ca-trust
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Toolchain de build (identico ao ci.yml) + binutils explicito (readelf/
+      # objdump — o scan depende deles; binutils ja vem com gcc-c++, mas pinamos
+      # o nome para nao surpreender se a imagem base mudar). checksec e OPCIONAL:
+      # o veredito do scan vem do readelf, entao nao o instalamos no runner
+      # (menos superficie); o script degrada sem ele sem perder o gate.
+      - name: Instalar dependencias de build (+ binutils)
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake \
+            ninja-build \
+            gcc-c++ \
+            binutils \
+            pkgconf-pkg-config \
+            gtkmm4.0-devel \
+            libadwaita-devel \
+            libcurl-devel \
+            libsecret-devel \
+            glib2-devel
+
+      # Release de proposito: e o unico modo que liga o S4. (Debug nem aplica as
+      # flags — ver comentario no CMakeLists.) CMAKE_EXPORT_COMPILE_COMMANDS=ON
+      # da ao scan a prova deterministica do -fstack-clash-protection (que nao
+      # tem marcador ELF). Caminho identico ao do scan local: build-rel/.
+      - name: Configurar e compilar (Release, hardening ligado)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          # So o binario de produto basta para o scan; -j usa todos os cores.
+          cmake --build build-rel --target bird_id_signer -j"$(nproc)"
+
+      # O gate: le o ELF e falha se faltar qualquer mitigacao do S4.
+      - name: Scan de hardening (gate fail-secure)
+        run: |
+          set -euo pipefail
+          ./scripts/scan_hardening.sh \
+            build-rel/src/bird_id_signer \
+            build-rel/compile_commands.json
