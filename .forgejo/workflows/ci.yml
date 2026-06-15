@@ -94,15 +94,18 @@ jobs:
           set -euo pipefail
           cmake --build build
 
-      # Conjunto HERMETICO: exclui o label "network" (-LE network). Sao os testes
-      # que NAO dependem de egress — devem passar sempre, identicos ao run local.
-      # O IT de TLS (label network) roda em job separado abaixo (tls-integration).
-      # `--output-on-failure` imprime o log do teste que quebrar; `-V` da o
-      # passo-a-passo no log do CI.
+      # Conjunto HERMETICO: exclui os labels de rede num UNICO -LE com regex
+      # (`network|homolog`). IMPORTANTE: o CTest 4.x NAO acumula `-LE` repetido
+      # (`-LE network -LE homolog` deixaria um dos labels passar); a forma correta
+      # de excluir os dois e a alternancia de regex. Sao os testes que NAO dependem
+      # de egress — devem passar sempre, identicos ao run local. O IT de TLS (label
+      # network) roda no job tls-integration; o T1 (label homolog) so roda manual
+      # (workflow t1-homolog.yml). `--output-on-failure` imprime o log do teste que
+      # quebrar; `-V` da o passo-a-passo no log do CI.
       - name: Testes (ctest, hermetico)
         run: |
           set -euo pipefail
-          ctest --test-dir build -V --output-on-failure -LE network
+          ctest --test-dir build -V --output-on-failure -LE 'network|homolog'
 
   # ===========================================================================
   # IT de TLS ponta-a-ponta (Q5d / ACHADO-Q2-HTTP-1) — EXIGE EGRESS DE REDE

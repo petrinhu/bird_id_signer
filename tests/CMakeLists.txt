@@ -40,6 +40,13 @@
 #                                 (ADR-013), montagem do SignFlowRequest move-only
 #                                 (ReusableSession/ADR-006/008), resumo do
 #                                 resultado e apresentação do erro (sanitizado).
+#   t1_config_test.cpp          — T1: lógica PURA de config/pré-condição do harness
+#                                 de integração (tests/t1_config.h) — parse das env
+#                                 (presente/ausente/vazia=ausente), defaults de URL/
+#                                 doc, "o que falta" sem vazar valor (ADR-006), CAINFO/
+#                                 doc ilegível, OTP por stdin. HERMÉTICO (env/disco
+#                                 injetados); o corpo de REDE vive em
+#                                 t1_integration_test.cpp (alvo/label separados).
 #
 # Linka as libs por camada que estão sob teste:
 #   bird_id_signer_shared    → SecureString.
@@ -70,6 +77,7 @@ add_executable(bird_id_signer_tests
     sign_flow_runner_test.cpp
     login_logic_test.cpp
     sign_flow_ui_logic_test.cpp
+    t1_config_test.cpp
 )
 
 target_link_libraries(bird_id_signer_tests PRIVATE
@@ -121,3 +129,44 @@ target_link_libraries(bird_id_tls_it PRIVATE
 # PROPERTIES LABELS aplica o rotulo "network" a TODOS os testes descobertos neste
 # alvo (que sao so os de TLS) — e o que permite o filtro -L/-LE acima.
 gtest_discover_tests(bird_id_tls_it PROPERTIES LABELS "network")
+
+# ===========================================================================
+# T1 — HARNESS DE INTEGRACAO EM HOMOLOGACAO, em ALVO E LABEL SEPARADOS
+# ===========================================================================
+#
+# t1_integration_test.cpp roda o fluxo de assinatura REAL ponta-a-ponta contra
+# Bird-ID (apihom.birdid.com.br) + CESS (cess.lab.vaultid.com.br), SEM mocks,
+# reportando passo a passo (valida o CONTRATO: anomalia CESS 201, polling do
+# prepared_hash, header de auth, juncao, download). E teste de REDE + credencial
+# viva.
+#
+# Vive num executavel SEPARADO (bird_id_t1_it) para receber o label CTest
+# "homolog" SEM contaminar a suite hermetica (gtest_discover_tests aplica
+# PROPERTIES a todos os testes do alvo). Assim:
+#   - conjunto hermetico:  ctest -LE network -LE homolog   (499 + config, offline)
+#   - IT de homologacao:   ctest -L  homolog               (so este alvo) + BIDS_T1_IT=1
+# Defesa dupla: alem do label, o caso faz GTEST_SKIP() sem BIDS_T1_IT (e tambem se
+# faltar credencial/CAINFO) — rodar o alvo sem a env / offline PULA, nao quebra.
+#
+# Caminho primario de uso: o lider roda scripts/run_t1.sh (seta BIDS_T1_IT=1 e
+# documenta as env vars). NAO entra no gate do CI (o runner global nao alcanca a
+# VaultID interna); ha um job MANUAL documentado em .forgejo/workflows/t1-homolog.yml.
+#
+# Linka platform (gateways/http/redactor/logger) + core (tipos de dominio) +
+# shared (SecureString). NAO precisa de app: o harness orquestra os gateways
+# diretamente (granularidade total p/ reportar cada passo). Precisa de
+# BIDS_FIXTURES_DIR para resolver o PDF de teste default (tests/fixtures/t1_sample.pdf).
+add_executable(bird_id_t1_it
+    t1_integration_test.cpp
+)
+target_link_libraries(bird_id_t1_it PRIVATE
+    GTest::gtest_main
+    bird_id_signer_shared
+    bird_id_signer_platform
+    bird_id_signer_core
+)
+target_compile_definitions(bird_id_t1_it PRIVATE
+    BIDS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
+# Rotula TODOS os testes deste alvo (so o do T1) como "homolog" — filtro -L/-LE.
+gtest_discover_tests(bird_id_t1_it PROPERTIES LABELS "homolog")

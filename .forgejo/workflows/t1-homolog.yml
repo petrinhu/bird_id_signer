@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# T1 — Harness de INTEGRACAO em HOMOLOGACAO (MANUAL, NAO-BLOQUEANTE).
+#
+# Roda o fluxo de assinatura REAL ponta-a-ponta contra Bird-ID
+# (apihom.birdid.com.br) + CESS (cess.lab.vaultid.com.br), reportando passo a
+# passo (valida o CONTRATO: anomalia CESS 201 no GET, polling do prepared_hash,
+# header de auth, juncao, download). E o alvo gated `bird_id_t1_it` (label CTest
+# "homolog"), destravado por BIDS_T1_IT=1.
+#
+# ====================== LEIA ANTES DE HABILITAR ============================
+# CAMINHO PRIMARIO = O LIDER RODA LOCALMENTE: `scripts/run_t1.sh`.
+#   Motivos: (1) o CESS de homologacao (cess.lab.vaultid.com.br) e a VaultID
+#   sao rede INTERNA — o runner global do Codeberg provavelmente NAO os alcanca;
+#   (2) o OTP do Bird-ID e EFEMERO (expira em segundos) — um job de CID nao
+#   interativo precisaria de Push/QR ou de um OTP injetado na hora, o que e
+#   fragil; (3) as credenciais sao vivas e sensiveis.
+#
+# Por isso este workflow:
+#   - dispara SO manualmente (workflow_dispatch) — NUNCA em push/pull_request,
+#     entao JAMAIS bloqueia merge (o gate de CI e o ci.yml hermetico);
+#   - le as credenciais de CI SECRETS (nunca hardcoded; ver abaixo);
+#   - exige um runner com ACESSO DE REDE a VaultID (self-hosted na rede do lab),
+#     selecionavel pelo input `runner_label`.
+#
+# SECRETS necessarios no repo/organizacao (Settings > Actions > Secrets):
+#   T1_CLIENT_ID, T1_CLIENT_SECRET, T1_USERNAME, T1_OTP, CESS_CA_PEM
+#   (CESS_CA_PEM = CONTEUDO do .pem da CA interna; o job o materializa em arquivo)
+# Opcional: T1_PROVIDER.
+#
+# Sem esses secrets / sem runner com rota a VaultID, o job PULA (precondicao do
+# proprio harness) ou falha por rede — e nao afeta o gate de merge de forma alguma.
+# ===========================================================================
+
+name: t1-homolog
+
+# SO manual. Sem `push`/`pull_request` de proposito — este job nunca entra no
+# caminho de merge. O operador escolhe o runner (default: o codeberg-small, que
+# provavelmente NAO alcanca a VaultID — troque por um self-hosted com rota).
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Label do runner (precisa de rota a cess.lab.vaultid.com.br)"
+        required: true
+        default: "codeberg-small"
+
+# Least privilege: so leitura do repo.
+permissions:
+  contents: read
+
+jobs:
+  t1-integration:
+    name: "T1 integracao (homologacao) — manual, nao bloqueante"
+    runs-on: ${{ github.event.inputs.runner_label }}
+    container:
+      image: fedora:41
+    # Mesmo manual, nunca derruba nada que dependa deste workflow.
+    continue-on-error: true
+    steps:
+      - name: Preparar container (git + CA roots)
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False git-core ca-certificates
+          update-ca-trust
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Instalar dependencias de build
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=False \
+            cmake ninja-build gcc-c++ pkgconf-pkg-config \
+            gtkmm4.0-devel libadwaita-devel libcurl-devel libsecret-devel glib2-devel
+
+      - name: Configurar (CMake + Ninja)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja
+
+      - name: Compilar o alvo do T1 (bird_id_t1_it)
+        run: |
+          set -euo pipefail
+          cmake --build build --target bird_id_t1_it
+
+      # Materializa a CA interna do CESS a partir do secret (CONTEUDO do .pem) num
+      # arquivo temporario fora do repo. NUNCA logado. TLS segue verificado
+      # (ADR-006): a CA so TROCA a ancora de confianca para a rede interna.
+      - name: Materializar CA do CESS (de secret)
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "${{ secrets.CESS_CA_PEM }}" > "$RUNNER_TEMP/cess-ca.pem"
+          test -s "$RUNNER_TEMP/cess-ca.pem" || { echo "secret CESS_CA_PEM vazio"; exit 1; }
+
+      # Roda o harness gated. BIDS_T1_IT=1 destrava; -L homolog roda so o alvo.
+      # As credenciais vem de SECRETS (nunca em claro no YAML/log). Se o runner
+      # nao alcancar a VaultID, o passo de rede falha — capturado por
+      # continue-on-error (acima) e SEM efeito no gate de merge.
+      - name: Rodar T1 (ctest -L homolog)
+        env:
+          BIDS_T1_IT: "1"
+          BIDS_T1_CLIENT_ID: ${{ secrets.T1_CLIENT_ID }}
+          BIDS_T1_CLIENT_SECRET: ${{ secrets.T1_CLIENT_SECRET }}
+          BIDS_T1_USERNAME: ${{ secrets.T1_USERNAME }}
+          BIDS_T1_OTP: ${{ secrets.T1_OTP }}
+          BIDS_T1_PROVIDER: ${{ secrets.T1_PROVIDER }}
+          BIDS_CESS_CAINFO: ${{ runner.temp }}/cess-ca.pem
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -V --output-on-failure -L homolog
