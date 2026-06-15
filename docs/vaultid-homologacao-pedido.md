@@ -24,6 +24,23 @@ na documentação oficial (`docs.vaultid.com.br`, crawl 2026-06-15).
 (ii) credenciais de aplicação de homologação fecha o fluxo, **sem contrato de produção nem
 compra de licença**, usando o certificado que você já tem.
 
+## Achados empíricos (2026-06-15, testados nos servidores reais de homologação)
+
+Verificado por requisição direta (deste ambiente, com egress + TLS válido):
+
+- **O CESS de homologação JÁ ESTÁ HOSPEDADO e no ar:** `https://cess.lab.vaultid.com.br` responde
+  HTTP 200 — _"Welcome to Bird ID Pro - CESS"_, versão **v1.12.5**, API 1.5.0; `/oauth` existe
+  (405 = POST-only), `/certificate-service` existe (403 = exige auth). **Logo, talvez NÃO seja
+  preciso rodar a imagem Docker** — dá para apontar o app direto para o CESS hospedado. (Confirmar
+  com a Soluti se a conta pessoal pode usá-lo e se há liberação de rede/IP necessária.)
+- **Autoregistro de `client_id` confirmado bloqueado:** `POST https://apihom.birdid.com.br/v0/oauth/application`
+  com corpo vazio devolve **`{"status":"error","message":"Invalid signature content"}`** (HTTP 400) —
+  ou seja, o endpoint é anônimo-acessível mas **exige a assinatura JWS com certificado SSL ICP-Brasil**,
+  que um e-CPF pessoal não satisfaz. Self-service sem o SSL é inviável (provado no servidor real).
+
+**Bloqueio remanescente real = só o `client_id`/`client_secret` de homologação.** O pedido abaixo
+pode focar nisso (a imagem do CESS vira opcional/fallback se o hospedado servir).
+
 > **Segurança:** nada de segredo neste arquivo. As credenciais que vierem vão por **variável
 > de ambiente / keyring**, NUNCA no repositório (público + sync — ADR-006). Ver `scripts/run_t1.sh`.
 
@@ -42,10 +59,14 @@ meus próprios documentos integrando-se à **API Bird-ID Cloud** e ao **CESS**. 
 fluxo em **homologação** (sem gerar assinaturas com valor jurídico) e, pela documentação, entendo
 que **o CESS em modo homologação dispensa licenciamento**. Solicito, então:
 
-1. **Acesso ao repositório de imagens do BirdID Pro/CESS** (`harbor.lab.vaultid.com.br` e o
-   docker-compose `VaultID/docker-cess`) para subir o CESS **em modo homologação** localmente.
-2. **Credenciais de aplicação de homologação** (`client_id` + `client_secret`) para
+1. **(Principal) Credenciais de aplicação de homologação** (`client_id` + `client_secret`) para
    `apihom.birdid.com.br`, habilitadas para **OAuth2 _password grant_**, escopo **`signature_session`**.
+   (Verifiquei que o autoregistro público exige certificado SSL ICP-Brasil, que não possuo — por isso
+   peço as credenciais diretamente.)
+2. **Uso do CESS de homologação `https://cess.lab.vaultid.com.br`** (que está hospedado e no ar,
+   Bird ID Pro CESS v1.12.5): confirmação de que minha conta pode usá-lo e eventual liberação de
+   rede/IP. **Só se o hospedado não servir**, então acesso ao repositório de imagens do BirdID Pro
+   (`harbor.lab.vaultid.com.br` / `VaultID/docker-cess`) para subir o CESS local em modo homologação.
 3. **Cadeia de confiança (truststore) de homologação** / a CA `.pem` necessária para o CESS e
    para a verificação TLS do cliente (minha aplicação exige TLS verificado, sem desligar).
 4. Confirmação de que minha **conta/CPF Bird-ID pessoal** pode autenticar em homologação
