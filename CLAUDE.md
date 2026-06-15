@@ -318,7 +318,7 @@ Resposta 201:
 }
 ```
 
-Status do documento: `SIGNED`, `PENDING`, entre outros.
+Status do documento: `SIGNED`, `WAITING`, `ERROR` (doc oficial VaultID, verificado 2026-06-15; a forma `PENDING` citada antes **não consta**). O cliente espera o `prepared_hash` ficar não-vazio (robusto a variações de status), mas deve tratar `ERROR` como **falha rápida** em vez de esperar o watchdog (ver S16 no TODO).
 
 ### 4. Juntar Assinatura ao Documento
 

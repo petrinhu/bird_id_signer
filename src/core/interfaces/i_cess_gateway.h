@@ -115,7 +115,7 @@ struct UploadResult {
 struct CessDocument {
     int id{0};
     std::string original_file_name;
-    std::string status;            // "SIGNED", "PENDING", ...
+    std::string status;            // "SIGNED" / "WAITING" / "ERROR" (doc VaultID; antes "PENDING")
     std::string prepared_hash;     // hex p/ assinar no Bird-ID (vazio até preparar)
     std::string prepared_checksum; // checksum do documento preparado
     std::string result;            // URL do resultado (download) quando disponível
