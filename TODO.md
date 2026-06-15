@@ -80,7 +80,7 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | C7 | W14 | CESS | Validação de assinatura: POST /validator-service (type, signature file, document file para detached) (herda F4). **FEITO** (workflow W14, `backend-engineer` + revisão `security-engineer` **aprovada**): `validate_signature` no Back (`ValidationType{Cms,CAdES}`, `ValidationResult` = overall + 4 eixos signature/date/crl/trust); impl com borda fail-fast (detached exige document; teto anti-DoS), multipart, tolera 2xx, parse defensivo (`bids::json`, fail-secure), body de erro truncado+sanitizado, **sem** `Authorization` (segue o contrato §7; ponto único documentado p/ habilitar se homologação exigir → confirmar no T1); 26 testes (borda/parse/2xx/PII-fora-do-log) + fixture. **Novo contrato `IHttpClient`** (aditivo, aprovado): `post_multipart_form` + sum type `MultipartPart{Text,File}` (o `post_multipart` de 1 arquivo não cobre texto+2 arquivos do validator); `CurlHttpClient` via `curl_mime` streaming. 499/499 (Debug+Release). **Follow-ups (Baixo)**: (a) `bool detached` poderia ser `enum SignatureForm` (idioma enum do projeto); (b) eixo `trust` expõe `chain` (não lido — só `message`); (c) job CI com `-DENABLE_SANITIZERS=ON` | Média | I1, F4, S13 | Baixa | ✅ Concluído | ✓ |
 | S16 | W14 | CESS | **[achado da doc oficial VaultID 2026-06-15]** O polling do C3 (`poll_prepared_hash`) espera o `prepared_hash` ficar não-vazio, mas **não trata o status `ERROR`** do documento — se o CESS falhar a preparação, o orquestrador faz polling até o **watchdog de 5 min** em vez de falhar rápido. A doc confirma os status `SIGNED`/`WAITING`/`ERROR` (não `PENDING`). Detectar `status == "ERROR"` no polling e abortar com `StepError` imediato (parse já lê o `status`); TDD. Robustez que o T1 exporia | Média | I1, C3 | Baixa | ⏳ Pendente | — |
 | S17 | W14 | UX/Erros | **[achado da tabela de códigos VaultID 2026-06-15]** Mapear os **códigos de retorno de negócio** (faixa 1000+, campo `code` do corpo; ver `docs/vaultid-codigos-retorno.md`) para (a) mensagem **sem jargão** na UI (ADR-013, alimenta `describe_step_error`), (b) classificação `StepErrorKind` por código (ex.: 1014/1012 → re-autenticar; 1180 CRT_REVOKED/1056 INVALID_CREDENTIALS → Permanent; 1268 OTP delay/1213 lock → Transient; 1072 → NetworkUnavailable; 1224 BILLING_LOCK → mensagem "sem créditos"), (c) tradução dos eixos do `ValidationResult` (1185-1192) no C7. Mapear por **código** (estável), não por `message` (varia). TDD. Melhora o diagnóstico do T1 e a UX | Média | I1, C7, G7 | Baixa | ⏳ Pendente | — |
-| S18 | W14 | Integração | **[achados do crawl COMPLETO da doc VaultID 2026-06-15 — 101/101 páginas; ver `docs/vaultid-referencia-completa.md`]** Alinhar a impl ao contrato **verificado** (aplicar o que é certo; **confirmar no T1** o incerto): (a) **VCSchema = `base64("PROVIDER-\|ACCESSTOKEN")`** — alinhar o construtor; (b) **user-discovery exige `client_id`+`client_secret` no body** (hoje só CPF); (c) **token do CESS pode expirar em ~900 s** (não 7 dias) — tratar expiração/renovação no keyring (ADR-006); (d) **`pwd_authorize` pode NÃO devolver `provider`/`authorization`** (vêm do `/oauth` do CESS e do QR/Push) → o `ReusableSession.authorization` (S13) pode precisar do `/oauth` do CESS; (e) **join pode retornar NOVO TCN** → o download do SAGA captura o TCN da resposta do join (fallback ao original); (f) **`user_cpf_cnpj` pode ser o TIPO e `val_cpf_cnpj` o VALOR** (confirmar); (g) persistir `provider`+`certificate_alias` no keyring/XDG (1º login). TDD onde aplicável | Alta | I1, S13, T1 | Média | ⏳ Pendente | — |
+| S18a | W14 | Integração | **[crawl VaultID 2026-06-15; ver `docs/vaultid-referencia-completa.md` — RE-implementação, NÃO depende de homologação]** Alinhar a impl ao contrato **verificado** (partes CERTAS, aplicáveis já): (a) **VCSchema = `base64("PROVIDER-\|ACCESSTOKEN")`** — alinhar o construtor `vcschema_header` ao formato exato; (b) **user-discovery exige `client_id`+`client_secret` no body** (hoje só CPF). TDD. Bugs que quebrariam o T1 se não corrigidos | Alta | I1, S13 | Baixa | ⏳ Pendente | — |
 | I3 | W19 | Integração | **[pós-1.0, decisão do líder 2026-06-15: manter assíncrono]** Avaliar o **fluxo SÍNCRONO do CESS** (`mode:"sync"` + `documents_source:"DATA_URL"`) como otimização do caso **PDF**: colapsa preparar+assinar+juntar+baixar num único POST (ver `docs/vaultid-referencia-completa.md` §3.10). **Decisão atual: NÃO migrar** — o assíncrono (I1) já está construído/testado, é mais geral (lote I2, não-PDF) e dá controle explícito da assinatura no Bird-ID. Reavaliar só se o T1 mostrar que o sync é mais robusto E o caso PDF dominar o uso. Confirmar antes: no modo sync, a cripto acontece no Bird-ID ou o CESS delega? | Baixa | I1, T1 | Média | 💡 Decisão tomada | — |
 | T0 | W14 | Qualidade | Testes unitários do orquestrador I1 + SAGA com *test doubles* (F4b): cada branch de falha e cada compensação, **sem rede** — **entregue COM o I1** (48 testes shift-left: auth/C1-C6, polling com IClock fake, guard de idempotência, compensação, cancelamento, watchdog; ASan/UBSan limpos) | Alta | I1, F4b | Média | ✅ Concluído | ✓ |
 | T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta. **HARNESS PRONTO** (`qa-engineer`): alvo gated `bird_id_t1_it` (label `homolog` + guard `BIDS_T1_IT`) wira `CurlHttpClient`+`BirdIdGateway`+`CessGateway` e roda os 9 passos contra a homologação, config 100% por env (`BIDS_T1_*`, `CAINFO`), OTP por stdin, logs sanitizados; `scripts/run_t1.sh` (um comando); PDF de teste; 13 testes herméticos de config; hermético segue **512/512** sem rede. **BLOQUEADO em IMP-T1**: falta o líder prover client_id/secret + CPF/cert de teste + CA do CESS homolog + acesso de rede VaultID. Executar = `scripts/run_t1.sh` com as env setadas | Alta | I1, S13 | Média | ⏳ Pendente (harness pronto; aguarda acesso) | — |
@@ -93,6 +93,7 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | Q4 | W14 | Qualidade | **[débito TDD legado]** Testes do código legado **fora do crítico** (Q1-Q3 cobriram segurança/gateways/domínio): lógica testável de G2 (`resolve_credential`, `is_pending_status`, `has_credentials`), G3 (`is_http_non_loopback`/validação de URL e loopback), G8 (cálculo de expiração e badge de sessão), A4/A5/S2. Fecha a cobertura mínima antes do release (DoD do TDD); demais UI cavalga com a próxima vez que for tocada | Média | G2, G3, G8, A4, A5 | Média | ⏳ Pendente | — |
 | S9 | W14 | Segurança | **[débito/achado Q1]** Mecanismo seguro de **credencial bundled**: `src/platform/app_credentials.h` é `.h`, logo vai ao repo PÚBLICO (resgatado por `!*.h`) **mesmo se receber `client_secret` real** → vazamento (Codeberg + IDrive). **DECIDIR** com o líder supremo: (a) injeção em build-time (`app_credentials.h.in` + `-DCLIENT_SECRET=` no CMake; gerado ignorado), ou (b) sem bundle — só placeholders vazios + config obrigatória via keyring (F6/G3). Até decidir, `app_credentials.h` fica **vazio** | Alta | G3, F6 | Média | 🎨 Pendente design | — |
 | J1 | W14 | Distribuição | Integração desktop: `.desktop`, ícone (SVG+PNGs), AppStream metainfo (`*.metainfo.xml` com `project_license` AGPL-3.0-or-later) validado com `appstreamcli` (ADR-010, ADR-011) | Alta | I1, F0 | Baixa | ⏳ Pendente | — |
+| S18b | W15 | Integração | **[crawl VaultID 2026-06-15 — RE-implementação que depende do T1 p/ confirmar]** Alinhar/confirmar as partes INCERTAS contra a homologação: (c) **token do CESS pode expirar em ~900 s** (não 7 dias) → tratar expiração/renovação no keyring (ADR-006); (d) **`pwd_authorize` pode NÃO devolver `provider`/`authorization`** (vêm do `/oauth` do CESS) → o `ReusableSession.authorization` (S13) pode precisar do `/oauth` do CESS; (e) **join pode retornar NOVO TCN** → download do SAGA captura o TCN da resposta do join (fallback ao original); (f) **`user_cpf_cnpj` TIPO vs `val_cpf_cnpj` VALOR** (confirmar); (g) persistir `provider`+`certificate_alias` (1º login). TDD | Média | I1, S13, T1 | Média | ⏳ Pendente | — |
 | D1 | W15 | Docs | Wiki do repo + documentação `.md` para iniciante: guia de instalação, configuração e uso passo a passo, glossário; inclui documentação da **validação ITI** (puxa de S7 — a validação do app é de sanidade; a definitiva é o Verificador ITI) | Média | T1 | Média | ⏳ Pendente | — |
 | J2 | W15 | Distribuição | Empacotamento nativo tríplice: RPM `.spec` (Fedora) + `debian/` (Ubuntu) + PKGBUILD (Manjaro/Arch); build reprodutível do CMake; tratar versões divergentes de gtkmm/libadwaita por distro (ADR-011) | Alta | J1, T1 | Alta | ⏳ Pendente | — |
 | S7 | W16 | Segurança | Conformidade ICP-Brasil: documentar (G7+D1) que a validação do app é de **sanidade** e a definitiva é o **Verificador ITI** (verificador.iti.gov.br); política de assinatura **decidida = PAdES AD-RB** (líder supremo 2026-06-12, ADR-013 — espelha o doc médico real do usuário; **sem ACT/carimbo de tempo**); documentar que a data/hora da rubrica é registrada pelo Bird-ID no conteúdo assinado, não é carimbo de ACT; alimenta o `policy` de C1 | Média | C7, D1 | Baixa | ⏳ Pendente | — |
@@ -116,53 +117,42 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 
 ## Scoring WSJF (priorização — AGILE §17.2, obrigatório em scale-up)
 
-> Justifica o WSJF de cada item **pendente** + os novos `TST-*`/`AUD-*`. `CoD = Valor + Criticidade temporal + Redução de risco`; `WSJF = CoD / Job Size`. Consolidado de **4 lentes** (`software-architect`=dependência/fundação, `product-manager`=CoD, `engineering-manager`=Job Size, `scrum-master`=ondas), papel do Cosmo (COO) exercido na thread.
+> Justifica o WSJF de cada item **pendente** (33 itens; os ✅ saíram da tabela — reorder 2026-06-15). `CoD = Valor + Criticidade temporal + Redução de risco`; `WSJF = CoD / Job Size`. Consolidado de **4 lentes** (`software-architect`=dependência/fundação, `product-manager`=CoD, `engineering-manager`=Job Size, `scrum-master`=ondas), papel do Cosmo (COO) exercido na thread.
 >
-> **Atenção (anti-leitura-errada):** a ordem de execução da tabela acima é **topological-primeiro** (por onda/pré-requisito); o WSJF só reordena **dentro** de cada onda. Por isso `I1` (WSJF 3.9, mas **fundação/hub** — pré-req de ~10 itens) fica em W13 apesar do score baixo: errar nele é o retrabalho mais caro. Idem `G12`/`J2` (épicos de alto Job Size).
+> **Atenção (anti-leitura-errada):** a ordem de execução da tabela acima é **topological-primeiro** (por onda/pré-requisito); o WSJF só reordena **dentro** de cada onda. Por isso `T1` (WSJF 6.9, rank 14, mas **pivô topológico** — pré-req de ~11 itens) gateia W15+ apesar do score médio. Já `S18a` (WSJF 16.3, topo) é genuinamente o próximo: alto valor **E** pronto-agora (corrige bugs que quebrariam o T1, sem depender de homologação). `J2`/`G11` ficam pós-1.0 (alto Job Size, baixo WSJF).
 
 | Rank | ID | Valor | Criticidade | Red.Risco | CoD | Job Size | WSJF |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | S7 | 13 | 14 | 14 | 41 | 3 | 13.7 |
-| 2 | C6 | 19 | 18 | 17 | 54 | 4 | 13.5 |
+| 1 | S18a | 16 | 16 | 17 | 49 | 3 | 16.3 |
+| 2 | S7 | 13 | 14 | 14 | 41 | 3 | 13.7 |
 | 3 | S9 | 13 | 17 | 19 | 49 | 4 | 12.3 |
-| 4 | G5 | 14 | 13 | 9 | 36 | 3 | 12.0 |
-| 5 | TST-T7 | 10 | 11 | 15 | 36 | 3 | 12.0 |
-| 6 | C4 | 20 | 19 | 16 | 55 | 5 | 11.0 |
-| 7 | S13 | 18 | 18 | 19 | 55 | 5 | 11.0 |
-| 8 | G7 | 16 | 15 | 10 | 41 | 4 | 10.3 |
-| 9 | G2 | 18 | 17 | 14 | 49 | 5 | 9.8 |
-| 10 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
-| 11 | C5 | 20 | 19 | 16 | 55 | 6 | 9.2 |
-| 12 | C7 | 12 | 11 | 12 | 35 | 4 | 8.8 |
-| 13 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
-| 14 | S5 | 15 | 16 | 18 | 49 | 6 | 8.2 |
-| 15 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
-| 16 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
-| 17 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
-| 18 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
-| 19 | S10 | 7 | 6 | 9 | 22 | 3 | 7.3 |
-| 20 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
-| 21 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
-| 22 | T0 | 16 | 15 | 18 | 49 | 7 | 7.0 |
-| 23 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
-| 24 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
-| 25 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
-| 26 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
-| 27 | S14 | 6 | 7 | 10 | 23 | 4 | 5.8 |
-| 28 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
-| 29 | S15 | 9 | 8 | 11 | 28 | 5 | 5.6 |
-| 30 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
-| 31 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
-| 32 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
-| 33 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
-| 34 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
-| 35 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
-| 36 | I1 | 20 | 20 | 18 | 58 | 15 | 3.9 |
-| 37 | Q5 | 9 | 8 | 12 | 29 | 8 | 3.6 |
-| 38 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
-| 39 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
-| 40 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
-| 41 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
-| 42 | G12 | 11 | 9 | 8 | 28 | 14 | 2.0 |
-| 43 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
-| 44 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
+| 4 | S16 | 8 | 9 | 11 | 28 | 3 | 9.3 |
+| 5 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
+| 6 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
+| 7 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
+| 8 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
+| 9 | S18b | 12 | 12 | 14 | 38 | 5 | 7.6 |
+| 10 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
+| 11 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
+| 12 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
+| 13 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
+| 14 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
+| 15 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
+| 16 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
+| 17 | S17 | 11 | 9 | 12 | 32 | 5 | 6.4 |
+| 18 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
+| 19 | S14 | 6 | 7 | 10 | 23 | 4 | 5.8 |
+| 20 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
+| 21 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
+| 22 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
+| 23 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
+| 24 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
+| 25 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
+| 26 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
+| 27 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
+| 28 | I3 | 6 | 4 | 6 | 16 | 5 | 3.2 |
+| 29 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
+| 30 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
+| 31 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
+| 32 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
+| 33 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
