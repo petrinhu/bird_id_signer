@@ -3230,3 +3230,60 @@ TEST_F(CessValidate, RepassaStopTokenAoHttp) {
 }
 
 }  // namespace
+
+// ===========================================================================
+// vcschema_header — formato VERIFICADO do VCSchema (S18a)
+// ---------------------------------------------------------------------------
+// Trava o contrato do builder estatico privado CessGateway::vcschema_header.
+// Formato oficial (doc §1.1): base64("<provider>-<username>|<access_token>");
+// para reuso de sessao o username vai vazio ⇒ base64("<provider>-|<token>").
+// Os valores base64 esperados foram computados off-line (RFC 4648, com '=') e
+// ficam acoplados aqui como single source of truth do contrato.
+//
+// Acesso ao helper privado estatico via friend CessGatewayTestAccess (declarado
+// friend no header de producao; definido SO no binario de teste). Precisa estar
+// no NAMESPACE REAL bids::platform (nao no anonimo) para casar com o friend; por
+// isso fica fora do "namespace {" acima.
+// ===========================================================================
+
+namespace bids::platform {
+struct CessGatewayTestAccess {
+    static std::string vcschema_header(std::string_view provider,
+                                       std::string_view username,
+                                       const bids::shared::SecureString& token) {
+        return CessGateway::vcschema_header(provider, username, token);
+    }
+};
+}  // namespace bids::platform
+
+TEST(CessVcSchemaHeader, FormatoProviderUsernameTokenEmBase64) {
+    // base64("SOLUTIHOM-12345678901|tok") == "U09MVVRJSE9NLTEyMzQ1Njc4OTAxfHRvaw=="
+    bids::shared::SecureString token{std::string_view{"tok"}};
+    const std::string header =
+        bids::platform::CessGatewayTestAccess::vcschema_header(
+            "SOLUTIHOM", "12345678901", token);
+    EXPECT_EQ(header,
+              "Authorization: VCSchema U09MVVRJSE9NLTEyMzQ1Njc4OTAxfHRvaw==");
+}
+
+TEST(CessVcSchemaHeader, UsernameVazioGeraReusoDeSessao) {
+    // Reuso de sessao: username vazio ⇒ "<provider>-|<token>".
+    // base64("SOLUTIHOM-|tok") == "U09MVVRJSE9NLXx0b2s="
+    bids::shared::SecureString token{std::string_view{"tok"}};
+    const std::string header =
+        bids::platform::CessGatewayTestAccess::vcschema_header("SOLUTIHOM", "",
+                                                               token);
+    EXPECT_EQ(header, "Authorization: VCSchema U09MVVRJSE9NLXx0b2s=");
+}
+
+TEST(CessVcSchemaHeader, NaoVazaTokenEmClaroNoCabecalho) {
+    // O token cru NUNCA pode aparecer em claro no header montado (ADR-006): ele
+    // entra apenas dentro do payload base64.
+    bids::shared::SecureString token{std::string_view{"super-secret-token-xyz"}};
+    const std::string header =
+        bids::platform::CessGatewayTestAccess::vcschema_header("PROVIDER",
+                                                               "user", token);
+    EXPECT_THAT(header,
+                ::testing::Not(::testing::HasSubstr("super-secret-token-xyz")));
+    EXPECT_THAT(header, ::testing::StartsWith("Authorization: VCSchema "));
+}

@@ -258,10 +258,18 @@ std::string CessGateway::auth_header() const {
     return "Authorization: Bearer " + std::string(access_token_.view());
 }
 
-std::string CessGateway::vcschema_header(std::string_view username,
+std::string CessGateway::vcschema_header(std::string_view provider,
+                                         std::string_view username,
                                          const bids::shared::SecureString& token) {
+    // Formato VERIFICADO (S18a; doc oficial §1.1): base64 de
+    // "<provider>-<username>|<access_token>". Reuso de sessao envia username
+    // vazio ⇒ "<provider>-|<access_token>" (exatamente o que o CESS devolve no
+    // Authorization da resposta de login). O token é SEGREDO — vai apenas dentro
+    // do payload base64, jamais em claro no header (ADR-006).
     std::string payload;
-    payload.reserve(username.size() + 1 + token.size());
+    payload.reserve(provider.size() + 1 + username.size() + 1 + token.size());
+    payload.append(provider);
+    payload.push_back('-');
     payload.append(username);
     payload.push_back('|');
     payload.append(token.view());

@@ -9,7 +9,8 @@
 // header de Authorization em auth_header(): usa o authorization PRONTO (VCSchema,
 // de A2) quando presente, senão cai no Bearer <token>. set_access_token() segue
 // disponível (define só o token; Bearer mode). VCSchema/Basic builders são helpers
-// privados para uso futuro.
+// privados de fallback (vcschema_header() com formato VERIFICADO em S18a: base64 de
+// "<provider>-<username>|<token>"); ainda sem call-site de producao.
 //
 // Pipeline CESS completo: revoke_session + create_transaction (C1) +
 // upload_document (C2) + get_transaction (C3) + join_signature (C5) +
@@ -139,10 +140,23 @@ private:
     // é efêmero no retorno e vai ao array de headers do request — NUNCA ao log.
     [[nodiscard]] std::string auth_header() const;
 
-    // vcschema_header(): "Authorization: VCSchema <base64(username|token)>"
-    // Formato VCSchema: base64url de "<username>|<access_token>"
+    // vcschema_header(): "Authorization: VCSchema <base64(provider-username|token)>"
+    // Formato VCSchema VERIFICADO (S18a; doc oficial §1.1): o payload é
+    // "<provider>-<username>|<access_token>" em base64 padrao. Para REUSO de sessao
+    // o username vai vazio ⇒ "<provider>-|<access_token>" (o CESS devolve exatamente
+    // esse formato no Authorization da resposta de login).
+    //
+    // Este helper é o FALLBACK para quando o pwd_authorize NAO devolver o
+    // authorization pronto (caso tratado no S18b/d). Hoje auth_header() prefere o
+    // authorization_ vindo do servidor; vcschema_header() ainda nao tem call-site de
+    // producao. Embute SEGREDO (token) — NUNCA logar (ADR-006).
     [[nodiscard]] static std::string vcschema_header(
-        std::string_view username, const bids::shared::SecureString& token);
+        std::string_view provider, std::string_view username,
+        const bids::shared::SecureString& token);
+    // Acesso de teste ao builder privado estatico (TDD S18a). Sem call-site de
+    // producao, este friend é o unico caminho para travar o contrato do formato
+    // sem tornar o helper publico. Definido apenas no binario de teste.
+    friend struct CessGatewayTestAccess;
 
     // basic_header(): "Authorization: Basic <base64(username:otp)>"
     [[nodiscard]] static std::string basic_header(
