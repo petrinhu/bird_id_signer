@@ -446,8 +446,12 @@ void LoginView::do_login(std::string cpf, std::string otp_plain,
     // Worker (ADR-004): NUNCA toca GTK; comunica via post_outcome → dispatcher.
 
     // Descoberta de provider é best-effort: erro aqui não bloqueia o login.
+    // S18a: o contrato VERIFICADO exige client_id + client_secret no body do
+    // user-discovery (credenciais da aplicação). Ambos ainda estão disponíveis
+    // aqui (só são movidos para o PwdAuthorizeRequest mais abaixo); o secret vai
+    // por const& SecureString, sem cópia em claro (ADR-006).
     std::string provider;
-    if (auto disc = m_gateway->user_discovery(cpf);
+    if (auto disc = m_gateway->user_discovery(cpf, client_id, client_secret);
         disc && !disc->slots.empty()) {
         provider = disc->slots.front().slot_alias;
     }

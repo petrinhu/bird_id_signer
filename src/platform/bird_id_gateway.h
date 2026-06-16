@@ -86,7 +86,9 @@ public:
     sign_hash(const SignHashRequest& req, std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<UserDiscoveryResponse, ApiError>
-    user_discovery(std::string_view cpf_cnpj, std::stop_token stop = {}) override;
+    user_discovery(std::string_view cpf_cnpj, std::string_view client_id,
+                   const bids::shared::SecureString& client_secret,
+                   std::stop_token stop = {}) override;
 
     [[nodiscard]] std::expected<CertificateDiscoveryResponse, ApiError>
     certificate_discovery(const bids::shared::SecureString& access_token,

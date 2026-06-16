@@ -242,7 +242,16 @@ TEST(T1Homolog, FluxoCompletoDeAssinaturaPontaAPonta) {
     // PASSO 1 — user-discovery (OPCIONAL): so se o provider nao veio por env.
     // ======================================================================
     if (cfg.provider.empty()) {
-        auto disc = bird.user_discovery(cfg.username);
+        // S18a: user-discovery exige client_id + client_secret no body. O secret
+        // vem de env (mesma fonte do PASSO 2); vira SecureString local e é zerado
+        // ao sair do escopo (ADR-006).
+        SecureString disc_secret;
+        if (auto s = real_env(bids::t1::kEnvClientSecret); s.has_value()) {
+            disc_secret = SecureString{*s};
+            if (!s->empty()) ::explicit_bzero(s->data(), s->size());
+        }
+        auto disc =
+            bird.user_discovery(cfg.username, cfg.client_id, disc_secret);
         if (disc.has_value() && !disc->slots.empty()) {
             cfg.provider = disc->slots.front().slot_alias;
             step_ok(1, "user-discovery",

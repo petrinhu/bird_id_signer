@@ -340,16 +340,25 @@ BirdIdGateway::sign_hash(const SignHashRequest& req, std::stop_token stop) {
 // user_discovery — POST /v0/oauth/user-discovery (read-only, sem sessão)
 // ---------------------------------------------------------------------------
 std::expected<UserDiscoveryResponse, ApiError>
-BirdIdGateway::user_discovery(std::string_view cpf_cnpj, std::stop_token stop) {
+BirdIdGateway::user_discovery(std::string_view cpf_cnpj,
+                              std::string_view client_id,
+                              const bids::shared::SecureString& client_secret,
+                              std::stop_token stop) {
     if (logger_) {
         logger_->info("user_discovery: consultando provider para " +
                       Redactor::sanitize(std::string(cpf_cnpj)));
     }
 
     const std::string cpf{cpf_cnpj};
+    // Contrato VERIFICADO (S18a): o body exige client_id + client_secret
+    // (credenciais da APLICACAO) alem do CPF. client_secret é SEGREDO: vira
+    // std::string só aqui, no escopo minimo do dump (ADR-006); o JSON cru NUNCA
+    // é logado e o Redactor cobre o caminho de erro.
     nlohmann::json j{
         {"user_cpf_cnpj", cpf},
         {"val_cpf_cnpj", cpf},
+        {"client_id", std::string(client_id)},
+        {"client_secret", std::string(client_secret.view())},
     };
 
     const std::string url = endpoint(base_url_, "/v0/oauth/user-discovery");

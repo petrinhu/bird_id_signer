@@ -257,6 +257,8 @@ public:
 
     [[nodiscard]] std::expected<UserDiscoveryResponse, ApiError>
     user_discovery(std::string_view /*cpf_cnpj*/,
+                   std::string_view /*client_id*/,
+                   const SecureString& /*client_secret*/,
                    std::stop_token /*stop*/ = {}) override {
         ++user_discovery_calls_;
         if (user_discovery_error_) {

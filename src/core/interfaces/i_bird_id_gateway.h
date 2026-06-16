@@ -189,9 +189,14 @@ public:
     sign_hash(const SignHashRequest& request, std::stop_token stop = {}) = 0;
 
     // POST /v0/oauth/user-discovery. Descobre o provider/slots de um CPF/CNPJ.
-    // Operação read-only; não exige sessão.
+    // Operação read-only; não exige sessão de usuário, MAS o contrato VERIFICADO
+    // (S18a) exige client_id + client_secret no body (credenciais da APLICACAO).
+    // O client_secret é SEGREDO: por const& SecureString (ADR-006 — sem cópia em
+    // claro; nunca logado).
     [[nodiscard]] virtual std::expected<UserDiscoveryResponse, ApiError>
-    user_discovery(std::string_view cpf_cnpj, std::stop_token stop = {}) = 0;
+    user_discovery(std::string_view cpf_cnpj, std::string_view client_id,
+                   const SecureString& client_secret,
+                   std::stop_token stop = {}) = 0;
 
     // GET /v0/oauth/certificate-discovery. Lista certificados da sessão ativa.
     // access_token por const& (a sessão segue de posse do chamador).

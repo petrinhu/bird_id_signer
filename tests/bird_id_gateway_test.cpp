@@ -839,4 +839,76 @@ TEST(BirdIdPollPush, Status200AprovadoPersisteTokenNoKeyring) {
     EXPECT_EQ(record.at("token"), "pseudo_push_at");
 }
 
+// ===========================================================================
+// user_discovery — body exige client_id + client_secret (S18a)
+// ---------------------------------------------------------------------------
+// Contrato VERIFICADO (doc oficial, crawl completo): alem de user_cpf_cnpj e
+// val_cpf_cnpj, o body de POST /v0/oauth/user-discovery EXIGE client_id e
+// client_secret. O client_secret trafega via SecureString (ADR-006: nao copia
+// em claro) e nao pode vazar no log.
+// ===========================================================================
+
+TEST(BirdIdUserDiscovery, BodyContemCredenciaisAlemDoCpf) {
+    // arrange
+    Harness h;
+    h.http->push_response(
+        HttpResponse{200, R"({"status":"S","slots":[{"slot_alias":"SOLUTIHOM","label":"Cert Teste"}]})"});
+    SecureString secret{std::string_view{"pseudo-client-secret"}};
+
+    // act
+    auto res = h.gateway.user_discovery("12345678901", "app-client-id", secret);
+
+    // assert — endpoint correto e UMA chamada
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(h.http->calls().size(), 1u);
+    const auto& call = h.http->calls().front();
+    EXPECT_EQ(call.method, "POST_JSON");
+    EXPECT_EQ(call.url, "https://api.birdid.com.br/v0/oauth/user-discovery");
+
+    // body: CPF (tipo e valor) + credenciais agora obrigatorias
+    const auto body = nlohmann::json::parse(call.body);
+    EXPECT_EQ(body.at("user_cpf_cnpj"), "12345678901");
+    EXPECT_EQ(body.at("val_cpf_cnpj"), "12345678901");
+    EXPECT_EQ(body.at("client_id"), "app-client-id");
+    EXPECT_EQ(body.at("client_secret"), "pseudo-client-secret");
+}
+
+TEST(BirdIdUserDiscovery, ParseiaSlotsDaResposta) {
+    // arrange
+    Harness h;
+    h.http->push_response(HttpResponse{
+        200,
+        R"({"status":"S","slots":[{"slot_alias":"SOLUTIHOM","label":"Cert A"},{"slot_alias":"VAULTIDHOM","label":"Cert B"}]})"});
+    SecureString secret{std::string_view{"sec"}};
+
+    // act
+    auto res = h.gateway.user_discovery("12345678901", "id", secret);
+
+    // assert
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->slots.size(), 2u);
+    EXPECT_EQ(res->slots[0].slot_alias, "SOLUTIHOM");
+    EXPECT_EQ(res->slots[0].label, "Cert A");
+    EXPECT_EQ(res->slots[1].slot_alias, "VAULTIDHOM");
+}
+
+TEST(BirdIdUserDiscovery, ClientSecretNaoVazaNoLogDeSucesso) {
+    // ADR-006: o client_secret enviado no body NUNCA pode aparecer em log claro.
+    // arrange
+    CapturingLogger logger;
+    auto http = std::make_shared<FakeHttpClient>();
+    FakeSecretStore store;
+    BirdIdGateway gateway{http, &store, &logger, kBaseUrl};
+    http->push_response(
+        HttpResponse{200, R"({"status":"S","slots":[]})"});
+    SecureString secret{std::string_view{"top-secret-value-987"}};
+
+    // act
+    auto res = gateway.user_discovery("12345678901", "id", secret);
+
+    // assert
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(logger.contains("top-secret-value-987"));
+}
+
 }  // namespace
