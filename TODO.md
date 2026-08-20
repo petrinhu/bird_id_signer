@@ -1,6 +1,8 @@
 > **ESTRUTURA CANÔNICA DO ARQUIVO — NÃO QUEBRAR A TABELA:** (1) **Comentários e instruções** (só no cabeçalho, acima da tabela) · (2) **TABELA UNIFICADA** (exatamente uma tabela markdown de trabalho: `| ID | Onda | … | Status |`) · **EOF** imediatamente após a última linha da tabela. **Proibido:** segunda tabela; linha em branco **dentro** da tabela (o Markdown parte o arquivo em várias tabelas); qualquer seção de checklist/INBOX/WSJF **depois** da tabela (isso vai no cabeçalho).
 
-# Assinador Digital Bird-ID — Tabela de Pendências
+# TODO — assinador_digital
+
+**Assinador Digital Bird-ID — Tabela de Pendências**
 
 Ordenada por execução (topological sort por pré-requisito + WSJF, método anti-retrabalho). Coluna **Onda** marca passos paralelizáveis (itens da mesma onda não dependem entre si). Testes são *enabler* e cavalgam com o código (shift-left); validação/integração em homologação e empacotamento ficam *downstream*. **Auditoria formal** (`internal-auditor`, manual AUDITORIAS) é *downstream* (pré-requisito = código já testado) e é o **gate go/no-go** antes do release: capítulos por especialista em **W17** (paralelos), consolidação do dossiê + índice mestre em **W18**. **Marco Release 1.0 = após a auditoria aprovada (fim de W18)** — fluxo de assinatura de **um** documento ponta a ponta, testado, empacotado, documentado **e auditado** (CRÍTICOS resolvidos). Ondas **W19+** são *pós-1.0* (assinatura em lote; re-auditoria da Fase 12.6). Decisões do líder supremo 2026-06-12.
 
