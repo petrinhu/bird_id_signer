@@ -36,8 +36,8 @@ static void on_about_clicked(GtkButton* /*btn*/, gpointer window) {
         "application-name", "Bird-ID Signer",
         "version",          "0.1.0-dev",
         "comments",         "Assine documentos com certificado digital Bird-ID (ICP-Brasil).",
-        "website",          "https://codeberg.org/petrus/assinador_digital",
-        "issue-url",        "https://codeberg.org/petrus/assinador_digital/issues",
+        "website",          "https://github.com/petrinhu/bird_id_signer",
+        "issue-url",        "https://github.com/petrinhu/bird_id_signer/issues",
         "license-type",     GTK_LICENSE_AGPL_3_0,
         "copyright",        "\xC2\xA9 2026 Petrus Silva Costa",  // © em UTF-8
         "developers",       developers,

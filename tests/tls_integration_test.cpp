@@ -24,7 +24,7 @@
 //   2. Guard de runtime BIDS_TLS_IT: sem a env var, cada caso faz GTEST_SKIP()
 //      ANTES de tocar a rede. Assim, mesmo se alguém rodar este alvo sem filtro
 //      offline, ele PULA (não falha).
-// O CI seta BIDS_TLS_IT=1 num job com egress garantido (ver .forgejo/workflows).
+// O CI seta BIDS_TLS_IT=1 num job com egress garantido (CI pendente de porte para GitHub Actions).
 
 #include "platform/http_client.h"
 

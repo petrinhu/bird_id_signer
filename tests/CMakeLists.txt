@@ -150,7 +150,7 @@ gtest_discover_tests(bird_id_tls_it PROPERTIES LABELS "network")
 #
 # Caminho primario de uso: o lider roda scripts/run_t1.sh (seta BIDS_T1_IT=1 e
 # documenta as env vars). NAO entra no gate do CI (o runner global nao alcanca a
-# VaultID interna); ha um job MANUAL documentado em .forgejo/workflows/t1-homolog.yml.
+# VaultID interna); ha um job MANUAL documentado em docs (job manual; CI pendente de porte).
 #
 # Linka platform (gateways/http/redactor/logger) + core (tipos de dominio) +
 # shared (SecureString). NAO precisa de app: o harness orquestra os gateways

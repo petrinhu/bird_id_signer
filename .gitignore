@@ -73,7 +73,7 @@ Testing/
 # =============================================================================
 # SEGURANCA / AppSec — adicionado para hardening defensivo
 # CONTEXTO DE RISCO: este diretorio e SIMULTANEAMENTE
-#   (a) repositorio git com remote PUBLICO (Codeberg), e
+#   (a) repositorio git com remote PUBLICO (GitHub), e
 #   (b) pasta de sincronizacao em nuvem (IDrive).
 # Qualquer segredo em plaintext aqui vaza por DUAS vias independentes.
 # Postura: fail-secure / secure-by-default — ignora-se por padrao tudo que

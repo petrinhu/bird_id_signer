@@ -3,7 +3,7 @@
 > Tipos de teste aplicáveis a este projeto (stack: **C++23/CMake + libcurl (rede/cliente HTTP) + gtkmm/libadwaita (UI) + cripto/ICP-Brasil**). O teste **unitário (T1)** fica sob a disciplina de **TDD red-green-refactor** (hoje manual; hook `tdd-guard` recomendado) e **não** é listado aqui nem vira item na tabela. Cada tipo abaixo vira um item `TST-*` em `TODO.md`, nas ondas *downstream* da implementação que cobre. Manual derivado do catálogo da skill `tab_pendencias`.
 
 ## TST-T2 — Análise Estática
-Bugs e más práticas sem executar o código. **Ferramentas:** `cppcheck` + `clang-tidy`. **Status:** `clang-tidy` roda localmente nos TUs tocados; falta o **gate automatizado no CI** (Forgejo, F8) — é o item `TST-T2`.
+Bugs e más práticas sem executar o código. **Ferramentas:** `cppcheck` + `clang-tidy`. **Status:** `clang-tidy` roda localmente nos TUs tocados; falta o **gate automatizado no CI** (pendente de porte para GitHub Actions, F8) — é o item `TST-T2`.
 
 ## TST-T3 — Fuzzing de Inputs
 Robustez do parsing de input não-confiável: JSON das respostas CESS/Bird-ID e PDF no viewer embutido (G12). **Ferramentas:** libFuzzer / AFL++. Harness por alvo (JSON, PDF) + corpus seed + triagem de crashes sob ASan.

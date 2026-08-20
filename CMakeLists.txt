@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 3.20)
 project(bird_id_signer
     VERSION 0.1.0
     DESCRIPTION "Assinador digital Bird-ID (VaultID/ICP-Brasil) — GUI desktop GTK4"
-    HOMEPAGE_URL "https://codeberg.org/"
+    HOMEPAGE_URL "https://github.com/petrinhu/bird_id_signer"
     LANGUAGES CXX
 )
 

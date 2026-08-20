@@ -1,6 +1,6 @@
 # gitleaks — configuracao de secret scanning do bird_id_signer  (item S3)
 #
-# CONTEXTO DE RISCO: este repo tem remote PUBLICO (Codeberg) e fica numa pasta
+# CONTEXTO DE RISCO: este repo tem remote PUBLICO (GitHub) e fica numa pasta
 # de sincronizacao em nuvem (IDrive). Vazamento de segredo aqui escapa por DUAS
 # vias. O app manipula client_secret, access_token, OTP, raw_signature e cadeia
 # PEM — exatamente o material que o gitleaks existe para barrar.

@@ -50,7 +50,7 @@ os dois numa só invocação).
 
 - **Trigger:** push de tag de release `v*` (mesmo gatilho do empacotamento J2).
 - **Output:** `bird_id_signer-<version>-sbom.cdx.json`
-- **Publicação:** anexado como **artefato da release** no Codeberg, ao lado dos
+- **Publicação:** anexado como **artefato da release** no GitHub, ao lado dos
   pacotes RPM/DEB/PKGBUILD (ADR-011). Fica versionado e imutável junto do binário
   que descreve.
 
@@ -126,7 +126,7 @@ escopo já comprometido.
 - [ ] syft pinado por versão no workflow de release
 - [ ] SBOM CycloneDX-JSON gerado sobre o artefato empacotado (não só fonte)
 - [ ] Deps vendoradas (FetchContent) refletidas no SBOM (via artefato ou input explícito)
-- [ ] SBOM anexado à release `v*` no Codeberg, ao lado de RPM/DEB/PKGBUILD
+- [ ] SBOM anexado à release `v*` no GitHub, ao lado de RPM/DEB/PKGBUILD
 - [ ] (incremento) SBOM assinado com cosign
 - [ ] (incremento) atestação de proveniência SLSA
 - [ ] (incremento) reescaneio periódico do SBOM publicado contra OSV/Grype
