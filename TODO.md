@@ -1,3 +1,5 @@
+> **ESTRUTURA CANÔNICA DO ARQUIVO — NÃO QUEBRAR A TABELA:** (1) **Comentários e instruções** (só no cabeçalho, acima da tabela) · (2) **TABELA UNIFICADA** (exatamente uma tabela markdown de trabalho: `| ID | Onda | … | Status |`) · **EOF** imediatamente após a última linha da tabela. **Proibido:** segunda tabela; linha em branco **dentro** da tabela (o Markdown parte o arquivo em várias tabelas); qualquer seção de checklist/INBOX/WSJF **depois** da tabela (isso vai no cabeçalho).
+
 # Assinador Digital Bird-ID — Tabela de Pendências
 
 Ordenada por execução (topological sort por pré-requisito + WSJF, método anti-retrabalho). Coluna **Onda** marca passos paralelizáveis (itens da mesma onda não dependem entre si). Testes são *enabler* e cavalgam com o código (shift-left); validação/integração em homologação e empacotamento ficam *downstream*. **Auditoria formal** (`internal-auditor`, manual AUDITORIAS) é *downstream* (pré-requisito = código já testado) e é o **gate go/no-go** antes do release: capítulos por especialista em **W17** (paralelos), consolidação do dossiê + índice mestre em **W18**. **Marco Release 1.0 = após a auditoria aprovada (fim de W18)** — fluxo de assinatura de **um** documento ponta a ponta, testado, empacotado, documentado **e auditado** (CRÍTICOS resolvidos). Ondas **W19+** são *pós-1.0* (assinatura em lote; re-auditoria da Fase 12.6). Decisões do líder supremo 2026-06-12.
@@ -23,6 +25,49 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 > - **ADR-011 Distribuição** — pacotes nativos: **RPM** (`.spec`, Fedora) + **DEB** (`debian/`, Ubuntu) + **PKGBUILD** (Manjaro/Arch).
 > - **ADR-012 Visualizador PDF embutido (Layout B)** — escolha do líder supremo (2026-06-12) pela tela de assinatura em **Layout B** (visualizador em cima, formulário embaixo) **com zoom no documento**. Implica visualizador PDF embutido via **`poppler-glib`** (lib de **sistema** via PkgConfig — a mesma do Evince; segue o padrão do ADR-002, **não** entra no `FetchContent`) renderizando a página em **`cairo`** numa `GtkDrawingArea`; provê zoom in/out/fit, navegação de página e *overlay* de rubrica **arrastável** (drag-to-position alimenta os campos x/y de G9). Tipos não-PDF não têm viewer (fallback informativo). Dependência de build nova: `poppler-glib-devel` (ausente no ambiente — instalar antes de G12).
 > - **ADR-013 Política de assinatura e UX sem jargão** — decisão do líder supremo (2026-06-12), **calibrada por evidência**: análise de um documento médico real do usuário (`pdfsig`/`openssl` sobre PDF assinado SOLUTI/Lacuna) revelou **PAdES AD-RB** (OID `2.16.76.1.7.1.11.1`), **sem carimbo de tempo de ACT**. O app adota a **mesma política: `AD_RB`** (Referência Básica) — espelha o fluxo médico real, tem validade jurídica (MP 2.200-2) e **não exige ACT** (sem custo por carimbo). A política **não é exposta na UI** (o usuário pediu "sem opções de cripto"): fixa em AD-RB. O **tipo de assinatura** também sai da tela principal — **automático por extensão** (PDF → `PDFSignature`/PAdES; demais → `CMS-attached`), com `CMS-detached` só em "Avançado". **Rubrica = padrão do Bird-ID** (carimbo do servidor; `visible_sign_img` omitido), posição **center-bottom** ajustável por *drag* (G9/G12). **Nota sobre data/hora:** o Bird-ID registra a data/hora **dentro do conteúdo assinado** (protegida contra adulteração e exibida na rubrica), porém isso **não é** carimbo de tempo de ACT independente; subir para AD-RT/RA (carimbo de ACT, custo) fica reservado a exigência futura de prova de tempo por terceiro / guarda de longuíssimo prazo.
+
+
+## Scoring WSJF (priorização — AGILE §17.2, obrigatório em scale-up)
+
+> Justifica o WSJF de cada item **pendente** (33 itens; os ✅ saíram da tabela — reorder 2026-06-15). `CoD = Valor + Criticidade temporal + Redução de risco`; `WSJF = CoD / Job Size`. Consolidado de **4 lentes** (`software-architect`=dependência/fundação, `product-manager`=CoD, `engineering-manager`=Job Size, `scrum-master`=ondas), papel do Cosmo (COO) exercido na thread.
+>
+> **Atenção (anti-leitura-errada):** a ordem de execução da tabela acima é **topological-primeiro** (por onda/pré-requisito); o WSJF só reordena **dentro** de cada onda. Por isso `T1` (WSJF 6.9, rank 14, mas **pivô topológico** — pré-req de ~11 itens) gateia W15+ apesar do score médio. Já `S18a` (WSJF 16.3, topo) é genuinamente o próximo: alto valor **E** pronto-agora (corrige bugs que quebrariam o T1, sem depender de homologação). `J2`/`G11` ficam pós-1.0 (alto Job Size, baixo WSJF).
+
+- **#1 `S18a`** · Valor 16 · Criticidade 16 · Red.Risco 17 · CoD 49 · Job Size 3 · **WSJF 16.3**
+- **#2 `S7`** · Valor 13 · Criticidade 14 · Red.Risco 14 · CoD 41 · Job Size 3 · **WSJF 13.7**
+- **#3 `S9`** · Valor 13 · Criticidade 17 · Red.Risco 19 · CoD 49 · Job Size 4 · **WSJF 12.3**
+- **#4 `S16`** · Valor 8 · Criticidade 9 · Red.Risco 11 · CoD 28 · Job Size 3 · **WSJF 9.3**
+- **#5 `S11`** · Valor 9 · Criticidade 9 · Red.Risco 10 · CoD 28 · Job Size 3 · **WSJF 9.3**
+- **#6 `TST-T2`** · Valor 12 · Criticidade 13 · Red.Risco 17 · CoD 42 · Job Size 5 · **WSJF 8.4**
+- **#7 `TST-T15`** · Valor 9 · Criticidade 10 · Red.Risco 12 · CoD 31 · Job Size 4 · **WSJF 7.8**
+- **#8 `J1`** · Valor 12 · Criticidade 11 · Red.Risco 8 · CoD 31 · Job Size 4 · **WSJF 7.8**
+- **#9 `S18b`** · Valor 12 · Criticidade 12 · Red.Risco 14 · CoD 38 · Job Size 5 · **WSJF 7.6**
+- **#10 `AUD-DEPS`** · Valor 9 · Criticidade 9 · Red.Risco 12 · CoD 30 · Job Size 4 · **WSJF 7.5**
+- **#11 `TST-T9`** · Valor 13 · Criticidade 14 · Red.Risco 17 · CoD 44 · Job Size 6 · **WSJF 7.3**
+- **#12 `AUD-COV`** · Valor 11 · Criticidade 11 · Red.Risco 14 · CoD 36 · Job Size 5 · **WSJF 7.2**
+- **#13 `AUD-API`** · Valor 13 · Criticidade 14 · Red.Risco 16 · CoD 43 · Job Size 6 · **WSJF 7.2**
+- **#14 `T1`** · Valor 18 · Criticidade 18 · Red.Risco 19 · CoD 55 · Job Size 8 · **WSJF 6.9**
+- **#15 `AUD2`** · Valor 14 · Criticidade 16 · Red.Risco 18 · CoD 48 · Job Size 7 · **WSJF 6.9**
+- **#16 `AUD6`** · Valor 17 · Criticidade 17 · Red.Risco 19 · CoD 53 · Job Size 8 · **WSJF 6.6**
+- **#17 `S17`** · Valor 11 · Criticidade 9 · Red.Risco 12 · CoD 32 · Job Size 5 · **WSJF 6.4**
+- **#18 `AUD3`** · Valor 13 · Criticidade 13 · Red.Risco 16 · CoD 42 · Job Size 7 · **WSJF 6.0**
+- **#19 `S14`** · Valor 6 · Criticidade 7 · Red.Risco 10 · CoD 23 · Job Size 4 · **WSJF 5.8**
+- **#20 `AUD5`** · Valor 11 · Criticidade 10 · Red.Risco 13 · CoD 34 · Job Size 6 · **WSJF 5.7**
+- **#21 `AUD-FRAMEWORK`** · Valor 8 · Criticidade 7 · Red.Risco 9 · CoD 24 · Job Size 5 · **WSJF 4.8**
+- **#22 `Q4`** · Valor 10 · Criticidade 9 · Red.Risco 12 · CoD 31 · Job Size 7 · **WSJF 4.4**
+- **#23 `TST-T3`** · Valor 11 · Criticidade 12 · Red.Risco 16 · CoD 39 · Job Size 9 · **WSJF 4.3**
+- **#24 `AUD1`** · Valor 16 · Criticidade 17 · Red.Risco 19 · CoD 52 · Job Size 12 · **WSJF 4.3**
+- **#25 `AUD4`** · Valor 10 · Criticidade 9 · Red.Risco 11 · CoD 30 · Job Size 7 · **WSJF 4.3**
+- **#26 `AUD-LANG`** · Valor 8 · Criticidade 7 · Red.Risco 10 · CoD 25 · Job Size 6 · **WSJF 4.2**
+- **#27 `AUD7`** · Valor 5 · Criticidade 4 · Red.Risco 8 · CoD 17 · Job Size 5 · **WSJF 3.4**
+- **#28 `I3`** · Valor 6 · Criticidade 4 · Red.Risco 6 · CoD 16 · Job Size 5 · **WSJF 3.2**
+- **#29 `D1`** · Valor 9 · Criticidade 8 · Red.Risco 7 · CoD 24 · Job Size 8 · **WSJF 3.0**
+- **#30 `J2`** · Valor 15 · Criticidade 12 · Red.Risco 9 · CoD 36 · Job Size 13 · **WSJF 2.8**
+- **#31 `T2`** · Valor 7 · Criticidade 4 · Red.Risco 7 · CoD 18 · Job Size 7 · **WSJF 2.6**
+- **#32 `G11`** · Valor 7 · Criticidade 4 · Red.Risco 5 · CoD 16 · Job Size 9 · **WSJF 1.8**
+- **#33 `I2`** · Valor 8 · Criticidade 5 · Red.Risco 6 · CoD 19 · Job Size 13 · **WSJF 1.5**
+
+## TABELA UNIFICADA
 
 | ID | Onda | Grupo | Descrição Técnica | Prioridade | Pré-requisito | Dificuldade | Status | Estado Auditado |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -83,7 +128,7 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | S18a | W14 | Integração | **[crawl VaultID 2026-06-15; ver `docs/vaultid-referencia-completa.md` — RE-implementação, NÃO depende de homologação]** Alinhar a impl ao contrato **verificado** (partes CERTAS, aplicáveis já): (a) **VCSchema = `base64("PROVIDER-\|ACCESSTOKEN")`** — alinhar o construtor `vcschema_header` ao formato exato; (b) **user-discovery exige `client_id`+`client_secret` no body** (hoje só CPF). TDD. Bugs que quebrariam o T1 se não corrigidos. **FEITO** (`backend-engineer`): (a) `vcschema_header(provider, username, token)` → `base64("<provider>-<username>\|<token>")` (reuso de sessão = username vazio; token como `SecureString`, nunca em claro); fallback do S18b/d, segue sem call-site de produção. (b) `user_discovery(cpf, client_id, client_secret, stop)` com `client_secret` por `const SecureString&`; body com as credenciais; `LoginView`+fake+harness T1 ajustados. **6 testes novos**; 518/518 (Debug+Release). **Achado**: `basic_header` também é dead code (mesmo padrão) — item próprio se o fluxo Basic for exercitado | Alta | I1, S13 | Baixa | ✅ Concluído | ✓ |
 | I3 | W19 | Integração | **[pós-1.0, decisão do líder 2026-06-15: manter assíncrono]** Avaliar o **fluxo SÍNCRONO do CESS** (`mode:"sync"` + `documents_source:"DATA_URL"`) como otimização do caso **PDF**: colapsa preparar+assinar+juntar+baixar num único POST (ver `docs/vaultid-referencia-completa.md` §3.10). **Decisão atual: NÃO migrar** — o assíncrono (I1) já está construído/testado, é mais geral (lote I2, não-PDF) e dá controle explícito da assinatura no Bird-ID. Reavaliar só se o T1 mostrar que o sync é mais robusto E o caso PDF dominar o uso. Confirmar antes: no modo sync, a cripto acontece no Bird-ID ou o CESS delega? | Baixa | I1, T1 | Média | 💡 Decisão tomada | — |
 | T0 | W14 | Qualidade | Testes unitários do orquestrador I1 + SAGA com *test doubles* (F4b): cada branch de falha e cada compensação, **sem rede** — **entregue COM o I1** (48 testes shift-left: auth/C1-C6, polling com IClock fake, guard de idempotência, compensação, cancelamento, watchdog; ASan/UBSan limpos) | Alta | I1, F4b | Média | ✅ Concluído | ✓ |
-| T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta. **HARNESS PRONTO** (`qa-engineer`): alvo gated `bird_id_t1_it` (label `homolog` + guard `BIDS_T1_IT`) wira `CurlHttpClient`+`BirdIdGateway`+`CessGateway` e roda os 9 passos contra a homologação, config 100% por env (`BIDS_T1_*`, `CAINFO`), OTP por stdin, logs sanitizados; `scripts/run_t1.sh` (um comando); PDF de teste; 13 testes herméticos de config; hermético segue **512/512** sem rede. **BLOQUEADO em IMP-T1**: falta o líder prover client_id/secret + CPF/cert de teste + CA do CESS homolog + acesso de rede VaultID. Executar = `scripts/run_t1.sh` com as env setadas | Alta | I1, S13 | Média | ⏳ Pendente (harness pronto; aguarda acesso) | — |
+| T1 | W14 | Qualidade | Testes de integração em homologação (cess.lab.vaultid.com.br + apihom.birdid.com.br), fluxo ponta a ponta. **HARNESS PRONTO** (`qa-engineer`): alvo gated `bird_id_t1_it` (label `homolog` + guard `BIDS_T1_IT`) wira `CurlHttpClient`+`BirdIdGateway`+`CessGateway` e roda os 9 passos contra a homologação, config 100% por env (`BIDS_T1_*`, `CAINFO`), OTP por stdin, logs sanitizados; `scripts/run_t1.sh` (um comando); PDF de teste; 13 testes herméticos de config; hermético segue **512/512** sem rede. **BLOQUEADO em IMP-T1**: falta o líder prover client_id/secret + CPF/cert de teste + CA do CESS homolog + acesso de rede VaultID. Executar = `scripts/run_t1.sh` com as env setadas **[nota de status: harness pronto; aguarda acesso]** | Alta | I1, S13 | Média | ⏳ Pendente | — |
 | TST-T7 | W14 | Testes | **[TST]** Scanning de binário: `checksec`/`hardening-check` valida as flags de hardening (S4) no binário de release — **fecha antes de J2** (ver `TESTES.md`). **FEITO** (`devops-sre`): `scripts/scan_hardening.sh` + job no `security.yml`; scan do binário Release atual = **7/7 flags presentes** (Full RELRO, PIE, canário, NX, Fortify, CET/IBT) | Média | S4 | Baixa | ✅ Concluído | ✓ |
 | TST-T2 | W14 | Testes | **[TST]** Análise estática como **gate no CI** (Forgejo F8): `cppcheck` + `clang-tidy` bloqueando *merge*, além do clang-tidy local (ver `TESTES.md`). **PARCIAL** (`devops-sre`): `.clang-tidy` + `.cppcheck-suppressions` + `scripts/static_analysis.sh` (cppcheck+clang-tidy sobre `src/` via `compile_commands.json`) + 3 fixes guiados pelos linters (value-init/`override`); build 499/499. **Falta**: cabear o job do gate no `.forgejo/workflows` (bloquear merge) | Média | F8, I1 | Baixa | 🟡 Parcial | — |
 | TST-T15 | W14 | Testes | **[TST]** Pre-CI: `scripts/preci.sh` espelha a suíte do CI localmente (build + ctest + lint + scan) antes do push (ver `TESTES.md`) | Média | F8 | Baixa | ⏳ Pendente | — |
@@ -112,47 +157,3 @@ Ordenada por execução (topological sort por pré-requisito + WSJF, método ant
 | T2 | W19 | Qualidade | **[pós-1.0]** Testes do orquestrador de lote I2 com *test doubles* (F4b): lote parcial (alguns OK / alguns falham), compensação por item, cancelamento no meio do lote, limite de 10, **sem rede** (cavalga com I2, shift-left) | Alta | I2, F4b | Média | ⏳ Pendente | — |
 | G11 | W20 | GUI | **[pós-1.0]** UI de **assinatura em lote**: file picker **multi-seleção** (até 10, com validação do teto), lista de status por arquivo (fila / preparando / assinando / ✅ / ❌ com motivo), barra de progresso agregada, resultado consolidado (pasta de saída + por-arquivo), **Cancelar** o lote (aciona o `stop_source` de I2) | Média | I2, G4, G7 | Média | ⏳ Pendente | — |
 | AUD7 | W21 | Auditoria | **[pós-1.0, Fase 12.6]** Re-auditoria pós-lançamento (`internal-auditor`): re-verifica achados remediados do dossiê, avalia riscos novos pós-release (CVEs em deps, mudanças, lote I2/G11), atualiza `docs/auditoria/`. Cadência recorrente | Baixa | AUD6 | Média | ⏳ Pendente | — |
-
----
-
-## Scoring WSJF (priorização — AGILE §17.2, obrigatório em scale-up)
-
-> Justifica o WSJF de cada item **pendente** (33 itens; os ✅ saíram da tabela — reorder 2026-06-15). `CoD = Valor + Criticidade temporal + Redução de risco`; `WSJF = CoD / Job Size`. Consolidado de **4 lentes** (`software-architect`=dependência/fundação, `product-manager`=CoD, `engineering-manager`=Job Size, `scrum-master`=ondas), papel do Cosmo (COO) exercido na thread.
->
-> **Atenção (anti-leitura-errada):** a ordem de execução da tabela acima é **topological-primeiro** (por onda/pré-requisito); o WSJF só reordena **dentro** de cada onda. Por isso `T1` (WSJF 6.9, rank 14, mas **pivô topológico** — pré-req de ~11 itens) gateia W15+ apesar do score médio. Já `S18a` (WSJF 16.3, topo) é genuinamente o próximo: alto valor **E** pronto-agora (corrige bugs que quebrariam o T1, sem depender de homologação). `J2`/`G11` ficam pós-1.0 (alto Job Size, baixo WSJF).
-
-| Rank | ID | Valor | Criticidade | Red.Risco | CoD | Job Size | WSJF |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | S18a | 16 | 16 | 17 | 49 | 3 | 16.3 |
-| 2 | S7 | 13 | 14 | 14 | 41 | 3 | 13.7 |
-| 3 | S9 | 13 | 17 | 19 | 49 | 4 | 12.3 |
-| 4 | S16 | 8 | 9 | 11 | 28 | 3 | 9.3 |
-| 5 | S11 | 9 | 9 | 10 | 28 | 3 | 9.3 |
-| 6 | TST-T2 | 12 | 13 | 17 | 42 | 5 | 8.4 |
-| 7 | TST-T15 | 9 | 10 | 12 | 31 | 4 | 7.8 |
-| 8 | J1 | 12 | 11 | 8 | 31 | 4 | 7.8 |
-| 9 | S18b | 12 | 12 | 14 | 38 | 5 | 7.6 |
-| 10 | AUD-DEPS | 9 | 9 | 12 | 30 | 4 | 7.5 |
-| 11 | TST-T9 | 13 | 14 | 17 | 44 | 6 | 7.3 |
-| 12 | AUD-COV | 11 | 11 | 14 | 36 | 5 | 7.2 |
-| 13 | AUD-API | 13 | 14 | 16 | 43 | 6 | 7.2 |
-| 14 | T1 | 18 | 18 | 19 | 55 | 8 | 6.9 |
-| 15 | AUD2 | 14 | 16 | 18 | 48 | 7 | 6.9 |
-| 16 | AUD6 | 17 | 17 | 19 | 53 | 8 | 6.6 |
-| 17 | S17 | 11 | 9 | 12 | 32 | 5 | 6.4 |
-| 18 | AUD3 | 13 | 13 | 16 | 42 | 7 | 6.0 |
-| 19 | S14 | 6 | 7 | 10 | 23 | 4 | 5.8 |
-| 20 | AUD5 | 11 | 10 | 13 | 34 | 6 | 5.7 |
-| 21 | AUD-FRAMEWORK | 8 | 7 | 9 | 24 | 5 | 4.8 |
-| 22 | Q4 | 10 | 9 | 12 | 31 | 7 | 4.4 |
-| 23 | TST-T3 | 11 | 12 | 16 | 39 | 9 | 4.3 |
-| 24 | AUD1 | 16 | 17 | 19 | 52 | 12 | 4.3 |
-| 25 | AUD4 | 10 | 9 | 11 | 30 | 7 | 4.3 |
-| 26 | AUD-LANG | 8 | 7 | 10 | 25 | 6 | 4.2 |
-| 27 | AUD7 | 5 | 4 | 8 | 17 | 5 | 3.4 |
-| 28 | I3 | 6 | 4 | 6 | 16 | 5 | 3.2 |
-| 29 | D1 | 9 | 8 | 7 | 24 | 8 | 3.0 |
-| 30 | J2 | 15 | 12 | 9 | 36 | 13 | 2.8 |
-| 31 | T2 | 7 | 4 | 7 | 18 | 7 | 2.6 |
-| 32 | G11 | 7 | 4 | 5 | 16 | 9 | 1.8 |
-| 33 | I2 | 8 | 5 | 6 | 19 | 13 | 1.5 |
