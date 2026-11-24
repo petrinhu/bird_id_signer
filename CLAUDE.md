@@ -22,7 +22,7 @@ O fluxo completo é: autenticar usuário → preparar documento no CESS (gera ha
 
 ## Docs
 
-- [`docs/claude/referencia_apis.md`](docs/claude/referencia_apis.md): referência das APIs Bird-ID Cloud e CESS, fluxo de assinatura passo a passo, tipos de documento do CESS e endereços de rede. Ler antes de mexer no cliente HTTP ou no fluxo de assinatura.
+- [`docs/claude/referencia_apis.md`](docs/claude/referencia_apis.md): referência das APIs Bird-ID Cloud e CESS, fluxo de assinatura passo a passo, tipos de documento do CESS e endereços de rede.
 - `docs/vaultid-referencia-completa.md`, `docs/vaultid-codigos-retorno.md` e `docs/vaultid-homologacao-pedido.md`: doc oficial VaultID conferida (101/101 páginas), códigos de retorno e pedido de homologação.
 
 ## Leis do projeto
