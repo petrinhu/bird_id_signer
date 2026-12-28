@@ -77,13 +77,23 @@ jobs:
           sudo cp ca.pem /usr/local/share/ca-certificates/ci-test.crt
           sudo update-ca-certificates
           sudo sysctl -q net.ipv4.ip_unprivileged_port_start=443
-          ip=2
-          for pair in valid=badssl.com expired=expired.badssl.com wronghost=wrong.host.badssl.com selfsigned=self-signed.badssl.com; do
-            echo "127.0.0.$ip ${pair#*=}" | sudo tee -a /etc/hosts
-            openssl s_server -quiet -www -accept "127.0.0.$ip:443" -cert "${pair%%=*}.pem" -key "${pair%%=*}.key" &> /dev/null < /dev/null &
-            ip=$((ip + 1))
-          done
-          echo "0.0.0.0 api.birdid.com.br apihom.birdid.com.br cess.lab.vaultid.com.br cess.local" | sudo tee -a /etc/hosts
+          sudo tee -a /etc/hosts <<'EOF'
+          127.0.0.2 badssl.com
+          127.0.0.3 expired.badssl.com
+          127.0.0.4 wrong.host.badssl.com
+          127.0.0.5 self-signed.badssl.com
+          0.0.0.0 api.birdid.com.br apihom.birdid.com.br cess.lab.vaultid.com.br cess.local
+          EOF
+          cat > serve.py <<'EOF'
+          import http.server, ssl, threading
+          for ip, name in enumerate(("valid", "expired", "wronghost", "selfsigned"), 2):
+              server = http.server.ThreadingHTTPServer((f"127.0.0.{ip}", 443), http.server.SimpleHTTPRequestHandler)
+              tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              tls.load_cert_chain(name + ".pem", name + ".key")
+              server.socket = tls.wrap_socket(server.socket, server_side=True)
+              threading.Thread(target=server.serve_forever).start()
+          EOF
+          python3 serve.py &> serve.log &
           curl -sS -o /dev/null --retry 5 --retry-connrefused https://badssl.com/
       # No test found is a failure: a suite that ran nothing proves nothing.
       - name: Test
