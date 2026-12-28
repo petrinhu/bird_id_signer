@@ -94,7 +94,16 @@ jobs:
               threading.Thread(target=server.serve_forever).start()
           EOF
           python3 serve.py &> serve.log &
-          curl -sS -o /dev/null --retry 5 --retry-connrefused https://badssl.com/
+          # Ready only when the local server is the one that answers: right after the change in
+          # /etc/hosts, the name may still lead to the real site.
+          for _ in {1..15}; do
+            answer=$(curl -sS -m 5 -o /dev/null -w '%{remote_ip} %{http_code}' https://badssl.com/ || true)
+            echo "badssl.com: $answer"
+            [ "$answer" != "127.0.0.2 200" ] || exit 0
+            sleep 1
+          done
+          cat serve.log
+          exit 1
       # No test found is a failure: a suite that ran nothing proves nothing.
       - name: Test
         if: steps.scope.outputs.proven != 'true'
