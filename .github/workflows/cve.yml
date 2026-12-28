@@ -1,0 +1,49 @@
+name: cve
+
+# Known vulnerabilities in the third-party code that CMake downloads. The libraries of the system
+# (GTK, OpenSSL, curl) are not pinned here: the distribution updates them.
+on:
+  push:
+    branches: [main]
+    tags: ["**"]
+  pull_request:
+    paths: [CMakeLists.txt, .github/workflows/cve.yml]
+  schedule:
+    - cron: "23 6 * * *" # daily, UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cve-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cve:
+    name: OSV (pinned dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Ask OSV about each pinned commit
+        shell: bash
+        run: |
+          # "Nothing known" is `{}`. No body, or a body that is not an object, is an error.
+          osv() {
+            curl -fsS --retry 3 -d "{\"commit\":\"$1\"}" https://api.osv.dev/v1/query |
+              jq -er 'if type == "object" then [.vulns[]?.id] | join(" ") else error("not an answer from OSV") end'
+          }
+          # zlib 1.2.11 has known vulnerabilities: no answer for it means the check went blind.
+          control=$(osv cacf7f1d4e3d44d871b605da3b647f07d718623f)
+          [ -n "$control" ] || { echo "OSV knows nothing about a vulnerable commit: the check is blind"; exit 1; }
+          pins=0 found=0
+          while read -r pin; do
+            ids=$(osv "${pin##*/}")
+            echo "$pin: ${ids:-nothing known}"
+            pins=$((pins + 1))
+            [ -z "$ids" ] || found=$((found + 1))
+          done < <(grep -oE 'https://github\.com/[^ ]+/archive/[0-9a-f]{40}' CMakeLists.txt)
+          declared=$(grep -c '^FetchContent_Declare(' CMakeLists.txt)
+          echo "dependencies: $declared, checked: $pins, vulnerable: $found"
+          [ "$pins" -gt 0 ] && [ "$pins" -eq "$declared" ] && [ "$found" -eq 0 ]

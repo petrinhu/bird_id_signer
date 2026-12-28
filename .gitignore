@@ -224,3 +224,6 @@ gitleaks-report.*
 # explicitamente; qualquer novo arquivo em tests/fixtures/ que VA para o repo
 # deve ser verificado manualmente antes de ser adicionado (mock-data only).
 !tests/fixtures/*.json
+
+# The workflow of the secret scan has "secret" in its name, but holds none.
+!.github/workflows/secret-scan.yml

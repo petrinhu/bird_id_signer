@@ -1,0 +1,14 @@
+# Exact findings accepted by the secret scan, one per line, each one checked by hand.
+
+# Sample answers copied from the public API documentation of the vendor (docs.vaultid.com.br).
+8f41ef499daac183c92c7b6724c8ef024f253fa2:CLAUDE.md:generic-api-key:60
+8f41ef499daac183c92c7b6724c8ef024f253fa2:CLAUDE.md:generic-api-key:96
+079fc8cf5086510edc05b478454c1ff0640f23e6:docs/claude/referencia_apis.md:generic-api-key:42
+079fc8cf5086510edc05b478454c1ff0640f23e6:docs/claude/referencia_apis.md:generic-api-key:78
+
+# The first of those samples again, as input of the redactor tests.
+9453dffcaa5f3500e5f30a5450d3e4879af7012a:tests/redactor_test.cpp:generic-api-key:231
+9453dffcaa5f3500e5f30a5450d3e4879af7012a:tests/redactor_test.cpp:generic-api-key:259
+
+# Made-up value, with "pseudo" written in it.
+510575aa237095b49705a64c25ffc9f02f0bbfc3:tests/bird_id_gateway_test.cpp:generic-api-key:61

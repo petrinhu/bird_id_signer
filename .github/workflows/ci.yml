@@ -1,0 +1,124 @@
+name: CI
+
+# One run per push, on any branch. There is no pull_request run, which would test the merge that
+# GitHub simulates: that merge is tested by the push to main.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # finds the green runs (step "scope")
+
+# A new push cancels the old run of the same branch, never one on main or on a tag.
+concurrency:
+  group: ci-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || github.ref }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  linux:
+    name: Linux (gcc, Debug)
+    runs-on: ubuntu-26.04 # fixed: the system libraries and OpenSSL come from it
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Builds unless a green run already had this same content, Markdown aside (no test reads it).
+      # So text after a red push still builds. In doubt, or by hand, it builds. There is no finer
+      # selection: the suite is one program that runs in seconds.
+      - name: Scope
+        id: scope
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for sha in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=100" --jq '.workflow_runs[].head_sha'); do
+            if git diff --quiet "$sha" HEAD -- . ':(exclude)*.md'; then
+              echo "same content as $sha, already green" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo proven=true >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+      - name: Packages
+        if: steps.scope.outputs.proven != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build pkg-config \
+            libgtkmm-4.0-dev libadwaita-1-dev libcurl4-openssl-dev libsecret-1-dev \
+            libpoppler-glib-dev libssl-dev
+      - name: Configure
+        if: steps.scope.outputs.proven != 'true'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        if: steps.scope.outputs.proven != 'true'
+        run: cmake --build build
+      # The TLS tests ask badssl.com for one good and three bad certificates. Here those names are
+      # local servers with certificates made now, so the tests always run and never depend on that
+      # site. The names of the real signing service lead nowhere: no test can reach it.
+      - name: Local TLS servers
+        if: steps.scope.outputs.proven != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/tls" && cd "$RUNNER_TEMP/tls"
+          cert() { # NAME HOST [OPTION...]
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$1.key" \
+              -out "$1.pem" -subj "/CN=$2" -addext "subjectAltName=DNS:$2" "${@:3}" 2> /dev/null
+          }
+          cert ca ca.invalid -days 2
+          signed=(-CA ca.pem -CAkey ca.key)
+          cert valid badssl.com -days 2 "${signed[@]}"
+          cert expired expired.badssl.com "${signed[@]}" -not_before 20200101000000Z -not_after 20200102000000Z
+          cert wronghost other.invalid -days 2 "${signed[@]}"
+          cert selfsigned self-signed.badssl.com -days 2
+          sudo cp ca.pem /usr/local/share/ca-certificates/ci-test.crt
+          sudo update-ca-certificates
+          sudo sysctl -q net.ipv4.ip_unprivileged_port_start=443
+          sudo tee -a /etc/hosts <<'EOF'
+          127.0.0.2 badssl.com
+          127.0.0.3 expired.badssl.com
+          127.0.0.4 wrong.host.badssl.com
+          127.0.0.5 self-signed.badssl.com
+          0.0.0.0 api.birdid.com.br apihom.birdid.com.br cess.lab.vaultid.com.br cess.local
+          EOF
+          cat > serve.py <<'EOF'
+          import http.server, ssl, threading
+          for ip, name in enumerate(("valid", "expired", "wronghost", "selfsigned"), 2):
+              server = http.server.ThreadingHTTPServer((f"127.0.0.{ip}", 443), http.server.SimpleHTTPRequestHandler)
+              tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              tls.load_cert_chain(name + ".pem", name + ".key")
+              server.socket = tls.wrap_socket(server.socket, server_side=True)
+              threading.Thread(target=server.serve_forever).start()
+          EOF
+          python3 serve.py &> serve.log &
+          # Ready only when the local server is the one that answers: right after the change in
+          # /etc/hosts, the name may still lead to the real site.
+          for _ in {1..15}; do
+            answer=$(curl -sS -m 5 -o /dev/null -w '%{remote_ip} %{http_code}' https://badssl.com/ || true)
+            echo "badssl.com: $answer"
+            [ "$answer" != "127.0.0.2 200" ] || exit 0
+            sleep 1
+          done
+          cat serve.log
+          exit 1
+      # No test found is a failure: a suite that ran nothing proves nothing.
+      - name: Test
+        if: steps.scope.outputs.proven != 'true'
+        env:
+          BIDS_TLS_IT: "1"
+        run: ctest --test-dir build --output-on-failure --no-tests=error -j4 | tee "$RUNNER_TEMP/ctest.log"
+      # Only one test may skip itself: the one that signs with the real service and a live
+      # credential. Any other skip is a failure, because the suite guards keys and certificates.
+      - name: Skipped tests
+        if: steps.scope.outputs.proven != 'true'
+        run: |
+          skipped=$(sed -nE 's/^\s*[0-9]+ - (\S+) \((Skipped|Disabled|Not Run)\).*/\1/p' "$RUNNER_TEMP/ctest.log")
+          {
+            grep 'tests passed' "$RUNNER_TEMP/ctest.log"
+            echo "Tests that skipped themselves: $(grep -c . <<< "$skipped" || true)"
+            echo "$skipped"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$skipped" = "T1Homolog.FluxoCompletoDeAssinaturaPontaAPonta" ]
