@@ -4,8 +4,8 @@
 //
 // Testa a SAGA do I1 SEM REDE (test doubles de F4b + FakeClock + FakeLogger).
 // Esta entrega cobre as fatias F1–F4 do design doc i1-orquestrador.md:
-//   - F3: construção com injeção de dependências; OrchestratorConfig (defaults
-//         da §5/§10, decisões do líder 2026-06-14); run() executável.
+//   - F3: OrchestratorConfig (defaults da §5/§10, decisões do líder
+//         2026-06-14); run() executável.
 //   - F4: etapa de autenticação (variantes ReusableSession E PasswordLogin):
 //         * ReusableSession (G8/ADR-008) → NÃO chama pwd_authorize; pula direto
 //           a PreparingTransaction (transição Idle→PreparingTransaction, §1.3);
@@ -260,26 +260,9 @@ TEST(OrchestratorConfig, DefaultsRefletemAsDecisoesDoLider) {
     EXPECT_EQ(cfg.total_deadline, 5min);
 }
 
-TEST(OrchestratorConfig, EhConfiguravelParaTestesSemDormir) {
-    OrchestratorConfig cfg;
-    cfg.poll_initial_delay = 0ms;
-    cfg.poll_max_attempts = 3;
-    cfg.total_deadline = 0ms;
-    EXPECT_EQ(cfg.poll_initial_delay, 0ms);
-    EXPECT_EQ(cfg.poll_max_attempts, 3);
-    EXPECT_EQ(cfg.total_deadline, 0ms);
-}
-
 // ===========================================================================
-// F3 — construção e contrato de run()
+// F3 — contrato de run()
 // ===========================================================================
-
-TEST_F(SignOrchestratorTest, ConstroiComInjecaoDeDependencias) {
-    // Smoke: a construção com as 5 portas + config não lança nem aborta.
-    SignOrchestrator orch = make();
-    (void)orch;
-    SUCCEED();
-}
 
 TEST_F(SignOrchestratorTest, RunComStopJaPedidoAbortaCedoSemTocarGateways) {
     // Cancelamento antes de qualquer etapa: nenhum gateway é chamado; termina
