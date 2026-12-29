@@ -2,7 +2,6 @@
 #
 # Suíte de testes (gtest/gmock via FetchContent).
 #
-#   placeholder_test.cpp   — smoke do wiring gtest + nlohmann/json (F1).
 #   secure_string_test.cpp — Q1: SecureString (shared / ADR-006).
 #   redactor_test.cpp      — Q1: Redactor (platform / ADR-006).
 #   session_store_test.cpp — Q1: contrato ISecretStore + expires_at (ADR-006).
@@ -58,7 +57,6 @@
 # GTest::gmock entra pelos matchers (HasSubstr / Not / EXPECT_THAT) de vários testes.
 
 add_executable(bird_id_signer_tests
-    placeholder_test.cpp
     secure_string_test.cpp
     redactor_test.cpp
     session_store_test.cpp
